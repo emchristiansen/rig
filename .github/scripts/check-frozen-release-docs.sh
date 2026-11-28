@@ -5,8 +5,8 @@
 # requests' `## Changelog` / `## Migration` sections and the public API diff.
 # An ordinary PR never edits them — that is what makes several in-flight PRs
 # rebase cleanly. This guard fails a PR whose diff against its base touches
-# any of them. Release PRs (`release-plz-*` head branch or the `release`
-# label) are exempted by the workflow's job condition, not here.
+# any of them. Release PRs (a `release-plz-*` head branch, `HEAD_REF`, or the
+# `release` label among the space-separated `LABELS`) are exempt.
 #
 # A fork does not write these documents: it takes them from this repository
 # when it merges a release. There the base is the fork's own line, and a PR
@@ -22,6 +22,11 @@ set -euo pipefail
 
 base_ref="${1:-${BASE_REF:-origin/main}}"
 readonly base_ref
+
+if [[ "${HEAD_REF:-}" == release-plz-* || " ${LABELS:-} " == *" release "* ]]; then
+    echo "Release PR: release documents may change."
+    exit 0
+fi
 readonly frozen_pattern='^(CHANGELOG\.md|MIGRATING\.md|crates/[^/]+/CHANGELOG\.md|docs/migrations/.+)$'
 readonly canonical_repository='0xPlaygrounds/rig'
 
