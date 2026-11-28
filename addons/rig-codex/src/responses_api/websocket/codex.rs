@@ -41,7 +41,7 @@
 //! # ) -> Result<(), rig_core::error::ProviderError> {
 //! let provider =
 //!     OpenAIConfig::with_key(&chatgpt::DIALECT, "access-token").with_account_id("account-id");
-//! let wire = CodexResponses::new(Responses::new(provider, chatgpt::GPT_5_3_CODEX))?
+//! let wire = CodexResponses::new(Responses::new(provider, "gpt-5.3-codex"))?
 //!     .with_caller_identity(identity)
 //!     .with_codex_identity(conversation)?;
 //! let mut session = CodexWebSocketSessionBuilder::new(wire)?

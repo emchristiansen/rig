@@ -46,7 +46,7 @@ impl WebSocketClientExt for Recorder {
 fn anonymous_wire() -> CodexResponses {
     CodexResponses::new(Responses::new(
         OpenAIConfig::with_key(&chatgpt::DIALECT, "test-token"),
-        chatgpt::GPT_5_3_CODEX,
+        "gpt-5.3-codex",
     ))
     .expect("the ChatGPT dialect speaks the Codex contract")
 }
@@ -164,7 +164,7 @@ async fn a_wire_without_a_caller_identity_opens_nothing() {
         panic!("no caller identity, no handshake");
     };
     match error {
-        Error::Instance(inner) => assert_eq!(
+        Error::Permanent(inner) => assert_eq!(
             inner.downcast_ref::<MissingCallerIdentity>(),
             Some(&MissingCallerIdentity { dialect: "chatgpt" })
         ),

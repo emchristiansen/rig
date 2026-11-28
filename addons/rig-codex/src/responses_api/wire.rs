@@ -212,10 +212,10 @@ impl From<CodexRequestError> for rig_http::http_client::Error {
     fn from(error: CodexRequestError) -> Self {
         use rig_http::http_client::Error;
         match error {
-            CodexRequestError::NotACodexWire(error) => Error::instance(error),
-            CodexRequestError::MissingCallerIdentity(error) => Error::instance(error),
-            CodexRequestError::Compression(error) => Error::instance(error),
-            other => Error::instance(other),
+            CodexRequestError::NotACodexWire(error) => Error::permanent(error),
+            CodexRequestError::MissingCallerIdentity(error) => Error::permanent(error),
+            CodexRequestError::Compression(error) => Error::permanent(error),
+            other => Error::permanent(other),
         }
     }
 }

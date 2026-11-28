@@ -1,8 +1,7 @@
-# The fork's add-on crates (addons/). Upstream's PR gate compiles them as
-# workspace members and runs their doctests, but its test jobs name crates/
-# packages only, and the all-features lane that would run add-on tests is
-# skipped outside upstream's repository. This workflow runs the add-on
-# tests, lints and record-replay guard on the toolchain upstream's
+# The fork's add-on crates (addons/). Upstream's PR gate runs only the checks
+# its plan selects for a change, and runs the whole workspace's tests only
+# on a manual dispatch. This workflow runs the add-on tests, lints and
+# record-replay guard on every pull request, on the toolchain upstream's
 # rust-toolchain.toml names, and the tests of the one upstream script the
 # fork changes (addons/README.md lists it). It is the fork's own file; no
 # upstream workflow is edited.

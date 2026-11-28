@@ -146,11 +146,14 @@ fn a_function_calls_namespace_is_kept_in_its_item() {
 }
 
 /// A call whose arguments are not a JSON object is delivered, marked: Rig
-/// v0.46.0 does not refuse it (as the fork did when the provider called the
-/// item complete) or drop it (as the fork did otherwise). The arguments as
-/// the model sent them are in `invalid_arguments` and in the provider's
-/// item, whatever the item's status. A caller that must not run such a call
-/// refuses on the mark.
+/// does not refuse it (as the fork did when the provider called the item
+/// complete) or drop it (as the fork did otherwise). The arguments as the
+/// model sent them are in `invalid_arguments`, whatever the item's status. A
+/// caller that must not run such a call refuses on the mark.
+///
+/// An item the provider states complete keeps the provider's item. Since
+/// Rig v0.47 an item it states `incomplete` is a call never stated
+/// complete, and keeps no provider item.
 #[test]
 fn a_call_with_malformed_arguments_is_delivered_marked_with_the_raw_text() {
     for status in ["completed", "incomplete"] {
@@ -162,8 +165,12 @@ fn a_call_with_malformed_arguments_is_delivered_marked_with_the_raw_text() {
             Some("{\"x\":481"),
             "{status}: the mark carries the arguments as sent"
         );
-        let native = folded_call.native.as_ref().expect("the provider's item");
-        assert_eq!(native.item, malformed, "{status}");
+        if status == "completed" {
+            let native = folded_call.native.as_ref().expect("the provider's item");
+            assert_eq!(native.item, malformed, "{status}");
+        } else {
+            assert_eq!(folded_call.native, None, "{status}");
+        }
     }
 }
 

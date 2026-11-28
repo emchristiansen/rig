@@ -257,7 +257,7 @@ async fn a_unary_reply_is_kept_once_its_body_is_read() {
         capacity(4),
     );
     let kept = tee.frames();
-    let response = tee.send::<Bytes, Bytes>(get()).await.expect("answers");
+    let response = tee.send(get()).await.expect("answers");
     assert!(
         kept.snapshot().is_empty(),
         "nothing is kept before it is read"
@@ -274,7 +274,7 @@ async fn a_unary_reply_is_kept_once_its_body_is_read() {
         capacity(4),
     );
     let kept = tee.frames();
-    let response = tee.send::<Bytes, Bytes>(get()).await.expect("answers");
+    let response = tee.send(get()).await.expect("answers");
     response.into_body().await.expect("the body reads");
     assert_eq!(kept.snapshot(), [text("one"), text("two")]);
 
@@ -285,7 +285,7 @@ async fn a_unary_reply_is_kept_once_its_body_is_read() {
     );
     let kept = not_text.frames();
     not_text
-        .send::<Bytes, Bytes>(get())
+        .send(get())
         .await
         .expect("answers")
         .into_body()
@@ -424,7 +424,7 @@ async fn a_unary_reply_keeps_every_frame_of_its_body_whatever_the_capacity() {
         capacity(2),
     );
     let kept = tee.frames();
-    let response = tee.send::<Bytes, Bytes>(get()).await.expect("answers");
+    let response = tee.send(get()).await.expect("answers");
     response.into_body().await.expect("the body reads");
     let frames = kept.snapshot();
     assert_eq!(
@@ -615,7 +615,7 @@ async fn the_refused_frame_is_the_newest_kept_whatever_follows_it_in_its_chunk()
     }
 }
 
-/// A reply the driver does not stream, here a 201 that a transport returned
+/// A reply the driver does not stream, here a 503 that a transport returned
 /// as a response, is handed on as the transport delivered it and none of it
 /// is kept: the driver reads it into its error in a bounded number of
 /// chunks, and a body cut into one piece per event would be counted, and
@@ -637,7 +637,7 @@ async fn a_reply_the_driver_does_not_stream_is_handed_on_untouched_and_not_kept(
             http::HeaderValue::from_static("text/event-stream"),
         );
         NonSuccessStreamingClient {
-            status: http::StatusCode::CREATED,
+            status: http::StatusCode::SERVICE_UNAVAILABLE,
             headers,
             body: Bytes::from(body.clone()),
         }
@@ -683,7 +683,7 @@ async fn a_reply_the_driver_does_not_stream_is_handed_on_untouched_and_not_kept(
     assert_eq!(teed.report(), bare.report());
     assert_eq!(
         teed.provider_response_status(),
-        Some(http::StatusCode::CREATED)
+        Some(http::StatusCode::SERVICE_UNAVAILABLE)
     );
     assert_eq!(
         teed.provider_response_body(),

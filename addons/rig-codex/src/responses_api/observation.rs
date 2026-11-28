@@ -697,7 +697,8 @@ struct ObservingHttpClient<H> {
 }
 
 /// Whether Rig's driver reads this reply as server-sent events on the
-/// Codex contract: a reply of status 200, the one status the driver streams,
+/// Codex contract: a reply of a success status, the statuses the driver
+/// streams,
 /// whose content type the driver reads as `text/event-stream`, or which
 /// names no content type, which the Codex gateway sends and Rig's Codex wire
 /// accepts (`Encoded::with_relaxed_content_type`).
@@ -719,37 +720,26 @@ fn accepted_sse(status: http::StatusCode, headers: &http::HeaderMap) -> bool {
 }
 
 impl<H: HttpClientExt> HttpClientExt for ObservingHttpClient<H> {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes>,
-        T: WasmCompatSend,
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
+        req: Request<Bytes>,
+    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
     {
         self.inner.send(req)
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
+    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
     {
         self.inner.send_multipart(req)
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
+        req: Request<Bytes>,
+    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
         let sending = self.inner.send_streaming(req);
         let observation = self.observation.clone();
         async move {
@@ -803,7 +793,7 @@ impl ObservedBody {
     /// End the reply with `error`.
     fn fail(&mut self, error: ObservedReplyError) -> Poll<Option<http_client::Result<Bytes>>> {
         self.ended = true;
-        Poll::Ready(Some(Err(http_client::Error::Instance(Box::new(error)))))
+        Poll::Ready(Some(Err(http_client::Error::transient(error))))
     }
 
     /// Take the next piece of the pending chunk: its bytes through the line
@@ -826,9 +816,18 @@ impl ObservedBody {
                 Err(error) => (error.valid_up_to(), error.error_len().is_some()),
             };
             let (text, unfinished) = bytes.split_at(whole);
-            let frames: Vec<WireFrame> = self.framer.push(text).collect();
+            let frames: Vec<_> = self.framer.push(text).collect();
             let mut committed = false;
             for frame in frames {
+                // An event past the framer's limit reaches no decoder: Rig's
+                // driver, framing with the same limit, refuses it there.
+                // Nothing is committed; the piece is handed on for the
+                // driver to refuse, and nothing after it is read.
+                let Ok(frame) = frame else {
+                    self.ended = true;
+                    committed = true;
+                    break;
+                };
                 let WireFrame::Text(data) = frame else {
                     return self.fail(ObservedReplyError::NotUtf8);
                 };

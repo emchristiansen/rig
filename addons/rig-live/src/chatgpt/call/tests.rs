@@ -82,20 +82,17 @@ impl Backend {
 }
 
 impl HttpClientExt for Backend {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: http::Request<T>,
-    ) -> impl Future<Output = http_client::Result<http::Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
+        req: http::Request<Bytes>,
+    ) -> impl Future<Output = http_client::Result<http::Response<LazyBody>>> + WasmCompatSend + 'static
     {
         let (parts, body) = req.into_parts();
         self.requests.lock().expect("unpoisoned").push(Captured {
             method: parts.method,
             uri: parts.uri,
             headers: parts.headers,
-            body: body.into(),
+            body,
         });
         let reply = self.clone();
         async move {
@@ -108,7 +105,7 @@ impl HttpClientExt for Backend {
             }
             let response_status = reply.status;
             let response_headers = reply.headers.clone();
-            let body: LazyBody<U> = Box::pin(async move {
+            let body: LazyBody = Box::pin(async move {
                 if matches!(reply.rejection_at, RejectionAt::BodyTransport) {
                     return Err(http_client::Error::StreamEnded);
                 }
@@ -119,7 +116,7 @@ impl HttpClientExt for Backend {
                         String::from_utf8_lossy(&reply.body).into_owned(),
                     ));
                 }
-                Ok(U::from(reply.body))
+                Ok(reply.body)
             });
             let mut response = http::Response::builder().status(response_status);
             if let Some(headers) = response.headers_mut() {
@@ -129,22 +126,18 @@ impl HttpClientExt for Backend {
         }
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         _req: http::Request<http_client::MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<http::Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
+    ) -> impl Future<Output = http_client::Result<http::Response<LazyBody>>> + WasmCompatSend + 'static
     {
         std::future::ready(Err(http_client::Error::StreamEnded))
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        _req: http::Request<T>,
+        _req: http::Request<Bytes>,
     ) -> impl Future<Output = http_client::Result<http_client::StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
     {
         std::future::ready(Err(http_client::Error::StreamEnded))
     }

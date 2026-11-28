@@ -33,11 +33,11 @@ impl LiveCalls {
         }
         let request_id_header = self.request_id_header();
         let response = http
-            .send::<_, Bytes>(request)
+            .send(request.map(Bytes::from))
             .await
             .map_err(|error| reply_error(error, request_id_header))?;
         let (parts, body) = response.into_parts();
-        let body: LazyBody<Bytes> = body;
+        let body: LazyBody = body;
         let body = body
             .await
             .map_err(|error| reply_error(error, request_id_header))?;
@@ -88,7 +88,7 @@ impl PublicLiveSessions {
                 .await
                 .map_err(LiveApiError::Request)?;
         }
-        let response = match http.send::<_, Bytes>(request).await {
+        let response = match http.send(request.map(Bytes::from)).await {
             Ok(response) => response,
             Err(http_client::Error::InvalidStatusCodeWithDetails {
                 status,
@@ -108,7 +108,7 @@ impl PublicLiveSessions {
         };
         let (parts, body) = response.into_parts();
         let head = self.reply_head(parts.status, parts.headers);
-        let body: LazyBody<Bytes> = body;
+        let body: LazyBody = body;
         let body = match body.await {
             Ok(bytes) => ReplyBody::Received(bytes.to_vec()),
             Err(http_client::Error::InvalidStatusCodeWithDetails { body, .. }) => {

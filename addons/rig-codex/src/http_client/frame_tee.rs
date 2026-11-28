@@ -26,8 +26,8 @@
 //! when Rig's decoder refuses a frame, that frame is the newest one kept
 //! ([`RetainedFrames::last`]), at any capacity.
 //!
-//! Only a reply the driver streams is cut. It streams a reply of status 200
-//! and reads any other into its error, so a streamed reply of another
+//! Only a reply the driver streams is cut. It streams a reply of a success
+//! status and reads any other into its error, so a streamed reply of another
 //! status is handed on as the transport delivered it and none of it is
 //! kept: what the provider said is in Rig's error.
 //!
@@ -72,8 +72,8 @@ use std::task::{Context, Poll};
 /// streamed chunk that completes more than one frame is handed on as
 /// several chunks, one per frame. Requests are not kept.
 ///
-/// A streamed reply is cut only when its status is 200, the one status
-/// whose reply Rig's driver streams; a reply of any other status is handed
+/// A streamed reply is cut only when its status is a success, the statuses
+/// whose replies Rig's driver streams; a reply of any other status is handed
 /// on untouched and none of it is kept. A cut reply's frames are kept one
 /// at a time, so the store never
 /// holds more than its capacity of them, and when Rig's decoder refuses a
@@ -117,22 +117,16 @@ impl<H> HttpFrameTee<H> {
 }
 
 impl<H: HttpClientExt> HttpClientExt for HttpFrameTee<H> {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes>,
-        T: WasmCompatSend,
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
-    {
-        let sending = self.inner.send::<T, Bytes>(req);
+        req: Request<Bytes>,
+    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
+        let sending = self.inner.send(req);
         let frames = self.frames.clone();
         let framing = self.framing;
         async move {
             let (parts, body) = sending.await?.into_parts();
-            let body: LazyBody<U> = Box::pin(async move {
+            let body: LazyBody = Box::pin(async move {
                 let bytes = body.await?;
                 let exact = std::str::from_utf8(&bytes).is_ok();
                 frames.keep_whole(
@@ -141,30 +135,23 @@ impl<H: HttpClientExt> HttpClientExt for HttpFrameTee<H> {
                         .into_iter()
                         .map(|frame| FrameEvidence::of_wire_frame(frame, exact)),
                 );
-                Ok(U::from(bytes))
+                Ok(bytes)
             });
             Ok(Response::from_parts(parts, body))
         }
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
-    {
+    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
         self.inner.send_multipart(req)
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
+        req: Request<Bytes>,
+    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend {
         let sending = self.inner.send_streaming(req);
         let frames = self.frames.clone();
         let framing = self.framing;
@@ -285,7 +272,12 @@ impl TeedBody {
             end += line.len();
             let mut completed = false;
             for frame in framer.push(line) {
-                self.frames.keep(FrameEvidence::of_wire_frame(frame, exact));
+                // A frame past the framer's limit is no frame: Rig's driver,
+                // framing with the same limit, refuses it there, so there is
+                // nothing to keep, and the piece ends where the refusal is.
+                if let Ok(frame) = frame {
+                    self.frames.keep(FrameEvidence::of_wire_frame(frame, exact));
+                }
                 completed = true;
             }
             if completed {

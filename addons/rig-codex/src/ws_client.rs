@@ -58,7 +58,7 @@ impl UnsupportedCapability {
     #[must_use]
     pub fn is(error: &Error, capability: &'static str) -> bool {
         match error {
-            Error::Instance(inner) => inner
+            Error::Permanent(inner) => inner
                 .downcast_ref::<Self>()
                 .is_some_and(|unsupported| unsupported.capability == capability),
             _ => false,
@@ -79,7 +79,7 @@ pub trait WebSocketConnection: rig_http::ws_client::WebSocketConnection {
     /// The default refuses with [`UnsupportedCapability`] rather than
     /// reporting an empty buffer it never inspected.
     fn recv_ready(&mut self) -> WasmBoxedFuture<'_, Result<ReadyFrame>> {
-        Box::pin(std::future::ready(Err(Error::instance(
+        Box::pin(std::future::ready(Err(Error::permanent(
             UnsupportedCapability {
                 capability: "recv_ready",
             },
@@ -92,7 +92,7 @@ pub trait WebSocketConnection: rig_http::ws_client::WebSocketConnection {
     /// The default refuses with [`UnsupportedCapability`] rather than claiming
     /// a queue it never inspected is empty.
     fn flush(&mut self) -> WasmBoxedFuture<'_, Result<()>> {
-        Box::pin(std::future::ready(Err(Error::instance(
+        Box::pin(std::future::ready(Err(Error::permanent(
             UnsupportedCapability {
                 capability: "flush",
             },
