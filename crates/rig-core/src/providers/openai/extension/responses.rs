@@ -37,7 +37,9 @@ pub struct OpenAiResponsesOptions {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub context_management: Vec<ContextManagement>,
     /// `prompt_cache_options.comparison_response_id`, merged beside the
-    /// `ttl` and `mode` that `GenerationOptions::cache` sends.
+    /// `ttl` and `mode` that `GenerationOptions::cache` sends. On this route
+    /// leave its `ttl` unset: the cache retention sends it,
+    /// and a typed `ttl` here would win over it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_options: Option<PromptCacheOptions>,
     /// `background`: run the response asynchronously. HTTP only: a
@@ -120,9 +122,12 @@ impl OpenAiResponsesOptions {
     /// Send `prompt_cache_options.comparison_response_id`.
     #[must_use]
     pub fn prompt_cache_comparison(mut self, response_id: impl Into<String>) -> Self {
-        self.prompt_cache_options = Some(PromptCacheOptions {
-            comparison_response_id: Some(response_id.into()),
-        });
+        self.prompt_cache_options = Some(
+            self.prompt_cache_options
+                .take()
+                .unwrap_or_default()
+                .comparison_response_id(response_id),
+        );
         self
     }
 
@@ -274,7 +279,7 @@ impl ContextManagement {
 }
 
 /// The `prompt_cache_options` fields `GenerationOptions::cache` does not
-/// send.
+/// send, and its `ttl` for a route the cache retention does not reach.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct PromptCacheOptions {
@@ -282,6 +287,29 @@ pub struct PromptCacheOptions {
     /// one is compared with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comparison_response_id: Option<String>,
+    /// `ttl`: how long the provider keeps the prompt, as the wire spells it
+    /// (`"12h"`). On OpenAI's Responses route `GenerationOptions::cache`
+    /// sends it (`CacheRetention::Long` is `"12h"`), so leave it unset there.
+    /// The ChatGPT backend drops `CacheRetention::Long`; there this field is
+    /// the typed way to send it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
+}
+
+impl PromptCacheOptions {
+    /// Send `comparison_response_id`.
+    #[must_use]
+    pub fn comparison_response_id(mut self, response_id: impl Into<String>) -> Self {
+        self.comparison_response_id = Some(response_id.into());
+        self
+    }
+
+    /// Send `ttl`, spelled as the wire spells it, such as `"12h"`.
+    #[must_use]
+    pub fn ttl(mut self, ttl: impl Into<String>) -> Self {
+        self.ttl = Some(ttl.into());
+        self
+    }
 }
 
 /// The access programs a request runs under.

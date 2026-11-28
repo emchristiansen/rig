@@ -13,7 +13,12 @@ fn a_fully_set_section_serializes_under_the_responses_route() {
     let options = ChatGptOptions::default()
         .prompt_cache_key("conversation-1")
         .client_metadata("originator", "rig")
-        .access_programs(AccessPrograms::cyber(CyberAccess::Standard));
+        .access_programs(AccessPrograms::cyber(CyberAccess::Standard))
+        .prompt_cache_options(
+            PromptCacheOptions::default()
+                .ttl("12h")
+                .comparison_response_id("resp_0"),
+        );
     let entry = ProviderOptions::new()
         .with::<ChatGptExt>(&options)
         .expect("the options are sections");
@@ -23,7 +28,8 @@ fn a_fully_set_section_serializes_under_the_responses_route() {
         json!({"openai.responses": {
             "prompt_cache_key": "conversation-1",
             "client_metadata": {"originator": "rig"},
-            "access_programs": {"cyber": "standard"}
+            "access_programs": {"cyber": "standard"},
+            "prompt_cache_options": {"comparison_response_id": "resp_0", "ttl": "12h"}
         }})
     );
     for reserved in [
