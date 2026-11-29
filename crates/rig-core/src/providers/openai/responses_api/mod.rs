@@ -31,6 +31,7 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 pub mod error_code;
+pub mod failure;
 pub mod streaming;
 pub mod websocket;
 pub mod wire;
