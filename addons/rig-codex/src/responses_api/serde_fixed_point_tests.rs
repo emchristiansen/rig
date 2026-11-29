@@ -9,7 +9,7 @@ use crate::responses_api::fidelity_fixtures::{
 };
 use rig_core::completion::{AssistantContent, CompletionRequest};
 use rig_core::message::{
-    AssistantMessage, CallId, Document, DocumentData, DocumentMediaType, DocumentSourceKind,
+    AssistantMessage, CallId, DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind,
     Message, Opaque, Origin, ProviderCallId, ToolName, ToolResultContent, UserContent,
 };
 use serde::Serialize;
@@ -166,7 +166,7 @@ fn a_user_image_in_typed_base64_is_a_fixed_point() {
 #[test]
 fn a_user_text_document_is_a_fixed_point() {
     let request = with_history(vec![user_message(vec![
-        UserContent::Document(Document {
+        UserContent::Document(DocumentContent {
             data: DocumentData::Text("doc text".to_owned()),
             media_type: Some(DocumentMediaType::TXT),
             additional_params: None,
@@ -185,7 +185,7 @@ fn a_user_text_document_is_a_fixed_point() {
 #[test]
 fn a_user_pdf_document_is_a_fixed_point() {
     let request = with_history(vec![user_message(vec![
-        UserContent::Document(Document {
+        UserContent::Document(DocumentContent {
             data: DocumentData::File(DocumentSourceKind::Base64("JVBERi0=".to_owned())),
             media_type: Some(DocumentMediaType::PDF),
             additional_params: None,

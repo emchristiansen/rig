@@ -2,7 +2,6 @@ use super::*;
 use crate::completion::{AssistantContent, CompletionResponse};
 use crate::driver::{Decoded, feed_frames};
 use crate::streaming::{Item, StreamEvent};
-use crate::wire::AdapterEvent;
 use serde_json::json;
 
 /// `frames` decoded, classifier included, as one native reply.
@@ -343,14 +342,17 @@ fn finish_reasons_map_to_rig_endings() {
     }
     let failed = folded(&whole(json!({"content": []}), "ERROR")).expect("the reply decodes");
     assert_eq!(
-        failed.error.as_deref(),
+        failed.error.map(|error| error.to_string()).as_deref(),
         Some("Cohere ended the reply with an error")
     );
     let stated = folded(&[
         json!({"type": "message-end", "delta": {"finish_reason": "ERROR", "error": "overloaded"}}),
     ])
     .expect("the stream folds");
-    assert_eq!(stated.error.as_deref(), Some("overloaded"));
+    assert_eq!(
+        stated.error.map(|error| error.to_string()).as_deref(),
+        Some("overloaded")
+    );
     assert_eq!(stated.raw.at("/error"), Some(&json!("overloaded")));
 }
 
@@ -359,7 +361,8 @@ fn finish_reasons_map_to_rig_endings() {
 fn usage_falls_back_to_billed_units() {
     let usage = usage_of(Some(
         &json!({"billed_units": {"input_tokens": 3, "output_tokens": 4}}),
-    ));
+    ))
+    .expect("the counts fit");
     assert_eq!(usage.input_tokens, Some(3));
     assert_eq!(usage.output_tokens, Some(4));
     assert_eq!(usage.total_tokens, Some(7));
@@ -446,51 +449,6 @@ fn unknown_and_empty_events_are_skipped() {
     ));
 }
 
-/// A whole reply projects its usage and finish reason for observation,
-/// through the wire's encoded request and the driver.
-#[tokio::test]
-async fn a_reply_projects_its_metadata() {
-    use crate::observe::{Action, AdapterContext, ObservationLog, Subject};
-    use std::sync::Arc;
-
-    let body = json!({"id": "resp_1", "message": {"content": []}, "finish_reason": "COMPLETE",
-        "usage": usage()});
-    let http = crate::test_utils::RecordingHttpClient::new(body.to_string());
-    let wire = super::super::NativeChat::new(super::super::CohereConfig::new("key"), "command-a");
-    let log = Arc::new(ObservationLog::default());
-    crate::driver::Model::new(wire, http)
-        .call_observed(
-            crate::completion::CompletionRequest::new("hi"),
-            AdapterContext::new(log.clone(), Subject::default(), "call"),
-        )
-        .await
-        .expect("the reply folds");
-    let events: Vec<AdapterEvent> = log
-        .trace()
-        .observations
-        .iter()
-        .filter_map(|o| match &o.action {
-            Action::Adapter { observation } => Some(observation.event.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        events.iter().any(|event| matches!(event,
-            AdapterEvent::Usage { usage } if usage.input_tokens == Some(1706))),
-        "{events:?}"
-    );
-    assert!(
-        events.iter().any(|event| matches!(event,
-            AdapterEvent::Provider { verdict } if verdict.finish_reason.as_deref() == Some("COMPLETE"))),
-        "{events:?}"
-    );
-    assert!(
-        events.iter().any(|event| matches!(event,
-            AdapterEvent::Started { route, .. } if route == "/v2/chat")),
-        "{events:?}"
-    );
-}
-
 /// A content part of a type rig does not know is kept whole, its deltas
 /// merged in, and replays as it came.
 #[test]
@@ -572,7 +530,7 @@ fn a_reply_without_content_answers_nothing() {
     );
     let (unstated, failure) = empty(None);
     assert_eq!(
-        unstated.error.as_deref(),
+        unstated.error.map(|error| error.to_string()).as_deref(),
         Some("the provider ended the reply without a finish reason")
     );
     assert!(failure.is_some(), "a reply with no finish reason fails");
@@ -963,20 +921,16 @@ fn a_streamed_reply_without_a_plan_rebuilds_no_tool_plan() {
     );
 }
 
-/// Cohere reports no total, so the observed usage carries none: the
-/// observation is the decoder's normalized `Finish` usage, observed once by
-/// the driver, never the summed total a second parse would invent.
-#[tokio::test]
-async fn the_observed_usage_does_not_invent_a_total() {
-    let body = json!({"id": "r", "message": {"content": []}, "finish_reason": "COMPLETE",
-        "usage": {"tokens": {"input_tokens": 3, "output_tokens": 4}}});
-    let (observed, usage) = crate::driver::tests::observed_usage(
-        super::super::NativeChat::new(super::super::CohereConfig::new("key"), "command-a"),
-        crate::test_utils::RecordingHttpClient::new(body.to_string()),
-        crate::wire::Mode::Unary,
-    )
-    .await;
-    let totals: Vec<Option<u64>> = observed.iter().map(|usage| usage.total_tokens).collect();
-    assert_eq!(totals, [None], "Cohere reports no total_tokens");
-    assert_eq!(observed, [crate::wire::AdapterUsage::from(&usage)]);
+/// Counts whose sum passes `u64::MAX` are an error, without a panic or a
+/// wrapped total.
+#[test]
+fn usage_counts_that_overflow_are_an_error() {
+    let usage = json!({"tokens": {"input_tokens": u64::MAX, "output_tokens": 1}});
+    let failed = usage_of(Some(&usage));
+    assert!(
+        failed
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("overflow")),
+        "{failed:?}"
+    );
 }

@@ -110,51 +110,33 @@ impl<H> CodexHttpClient<H> {
 }
 
 impl<H: HttpClientExt> HttpClientExt for CodexHttpClient<H> {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes>,
-        T: WasmCompatSend,
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
-    {
-        let sending = self
-            .prepare(req)
-            .map(|request| self.inner.send::<Bytes, U>(request));
+        req: Request<Bytes>,
+    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
+        let sending = self.prepare(req).map(|request| self.inner.send(request));
         async move { sending?.await }
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
-    {
+    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
         let (mut parts, form) = req.into_parts();
         let sending = self
             .wire
             .stamp_headers(self.wire.codex_identity.as_ref(), &mut parts.headers)
-            .map(|()| {
-                self.inner
-                    .send_multipart::<U>(Request::from_parts(parts, form))
-            });
+            .map(|()| self.inner.send_multipart(Request::from_parts(parts, form)));
         async move { sending?.await }
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
+        req: Request<Bytes>,
+    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend {
         let sending = self
             .prepare(req)
-            .map(|request| self.inner.send_streaming::<Bytes>(request));
+            .map(|request| self.inner.send_streaming(request));
         async move { sending?.await }
     }
 }

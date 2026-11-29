@@ -190,7 +190,7 @@ impl rig_http::ws_client::WebSocketConnection for ScriptedConnection {
 impl WebSocketConnection for ScriptedConnection {
     fn recv_ready(&mut self) -> WasmBoxedFuture<'_, http_client::Result<ReadyFrame>> {
         if self.0.state().without_recv_ready {
-            return Box::pin(std::future::ready(Err(Error::instance(
+            return Box::pin(std::future::ready(Err(Error::permanent(
                 UnsupportedCapability {
                     capability: "recv_ready",
                 },
@@ -207,7 +207,7 @@ impl WebSocketConnection for ScriptedConnection {
     fn flush(&mut self) -> WasmBoxedFuture<'_, http_client::Result<()>> {
         let mut state = self.0.state();
         if state.without_flush {
-            return Box::pin(std::future::ready(Err(Error::instance(
+            return Box::pin(std::future::ready(Err(Error::permanent(
                 UnsupportedCapability {
                     capability: "flush",
                 },

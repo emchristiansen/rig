@@ -67,7 +67,7 @@ fn leaves(value: &Value, at: String, out: &mut Vec<String>) {
 }
 
 /// The body leaves the Responses wire writes itself or maps a
-/// `GenerationOptions` field to (section 6.3 of `TYPED_OPTIONS.md`).
+/// `GenerationOptions` field to (section 2.3 of `TYPED_OPTIONS.md`).
 const RESERVED: &[&str] = &[
     "/model",
     "/input",
@@ -108,4 +108,46 @@ fn no_field_writes_a_reserved_leaf() {
             );
         }
     }
+}
+
+/// Each reason the Responses and Codex backends send reads as its own
+/// variant and spells itself back as the wire does; another reason is kept
+/// verbatim in `Other`, and an absent or empty one is no reason.
+#[test]
+fn incomplete_reasons_read_typed_and_spell_back() {
+    for (wire, reason) in [
+        ("max_output_tokens", IncompleteReason::MaxOutputTokens),
+        ("content_filter", IncompleteReason::ContentFilter),
+        ("max_messages", IncompleteReason::MaxMessages),
+        ("steered", IncompleteReason::Steered),
+        ("interrupted", IncompleteReason::Interrupted),
+        (
+            "max_tool_calls",
+            IncompleteReason::Other("max_tool_calls".to_owned()),
+        ),
+    ] {
+        assert_eq!(IncompleteReason::from_wire(wire), reason, "{wire}");
+        assert_eq!(reason.as_str(), wire);
+        assert_eq!(reason.to_string(), wire);
+    }
+    assert_eq!(IncompleteReason::of(Some("")), None);
+    assert_eq!(IncompleteReason::of(None), None);
+}
+
+/// The OpenAI and ChatGPT extras give a reply's incomplete reason typed.
+#[test]
+fn the_extras_read_the_incomplete_reason_typed() {
+    use crate::completion::ReplyExtras;
+    use crate::message::Api;
+    use crate::providers::chatgpt::extension::ChatGptExtras;
+    use crate::providers::openai::extension::OpenAiExtras;
+    let api = Api::from_static("openai.responses");
+    let raw = json!({"status": "incomplete", "incomplete_details": {"reason": "steered"}});
+    let openai = OpenAiExtras::from_reply(&api, &raw).expect("the view reads");
+    assert_eq!(openai.incomplete_reason, Some(IncompleteReason::Steered));
+    let chatgpt = ChatGptExtras::from_reply(&api, &raw).expect("the view reads");
+    assert_eq!(chatgpt.incomplete_reason, Some(IncompleteReason::Steered));
+    let complete =
+        ChatGptExtras::from_reply(&api, &json!({"status": "completed"})).expect("the view reads");
+    assert_eq!(complete.incomplete_reason, None);
 }

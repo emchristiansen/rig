@@ -48,8 +48,8 @@ async fn incomplete_response_surfaces_partial_output() {
                 .expect("the reply is OpenAI's")
                 .expect("the reply holds the extras");
             assert_eq!(
-                extras.incomplete_reason.as_deref(),
-                Some("max_output_tokens"),
+                extras.incomplete_reason,
+                Some(openai::extension::IncompleteReason::MaxOutputTokens),
                 "incomplete_details should carry the truncation reason"
             );
 

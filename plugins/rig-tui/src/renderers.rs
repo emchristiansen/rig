@@ -10,33 +10,39 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::ScheduleLabel;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use rig_core::completion::{AssistantContent, Message};
-use rig_core::message::{Audio, Document, Image, ToolCall, ToolResult, UserContent, Video};
+use rig_core::completion::AssistantContent;
+use rig_core::message::{
+    Audio, DocumentContent, Image, ToolCall, ToolFunction, ToolResult, ToolResultContent,
+    UserContent, Video,
+};
 use rig_core::tool::{ExitStatus, KeptEnd, OutputCut, ToolResultContext};
 use rig_ecs::prelude::{Aside, AsideId, Author, AuthorKind, MessageId};
 use rig_harness::rig_core::conversation::Note;
 
 use super::{diff, markdown};
-use crate::Theme;
 use crate::highlight::Code;
+use crate::{CallItem, Theme};
 
 /// A tool call and its result, if it has one yet, as a render system sees
-/// them through [`ToolRender::view`].
-pub struct ToolCallView<'a> {
+/// them: a saved call, a live one or one streaming in.
+#[derive(Clone, PartialEq)]
+pub struct ToolRender {
     /// The call. While it streams, its arguments are what has come of them,
     /// and its id is not the final one.
-    pub call: &'a ToolCall,
+    pub call: ToolCall,
     /// Its result, once it is in the conversation.
-    pub result: Option<&'a ToolResult>,
+    pub result: Option<ToolResult>,
     /// Where the call stands.
     pub state: CallState,
     /// The transcript's colors.
     pub theme: Theme,
     /// What the call published, such as rig-core's `ExitStatus` and
-    /// `FilesChanged`, once it settled: in this run, or in an earlier one
+    /// `FilesChanged`, as the session keeps it with the call's result:
+    /// once the result is in the conversation, in this run or an earlier
+    /// one alike.
+    pub facts: Option<ToolResultContext>,
+    /// How long it ran, once it settled: in this run, or in an earlier one
     /// of a resumed session whose effect log was kept.
-    pub facts: Option<&'a ToolResultContext>,
-    /// How long it ran, once it settled, as for [`facts`](Self::facts).
     pub took: Option<Duration>,
     /// The output so far of a running call whose tool reports it as it
     /// runs ([`CallOutput`]), such as a command's: cut as tool output is
@@ -44,24 +50,27 @@ pub struct ToolCallView<'a> {
     /// `None` once the call answered, and before it printed anything.
     ///
     /// [`CallOutput`]: rig_harness::prelude::CallOutput
-    pub output: Option<&'a str>,
+    pub output: Option<String>,
     /// The tool and model calls the call started, and those they started,
     /// in order, each after the one that started it, through any effect
     /// between that is no call: such as a subagent's calls under the call
     /// that spawned it, through the spawn and the brief it was sent. Also
     /// after a resume, from the session's effect log
     /// ([`PastEffects`](crate::PastEffects)).
-    pub children: &'a [ChildCall],
+    pub children: Vec<ChildCall>,
+    /// The call as [`TranscriptView::selected`](crate::TranscriptView::selected)
+    /// names it; `None` for a call of an archived entry, which has no items.
+    pub item: Option<CallItem>,
 }
 
 /// A tool or model call that a tool call started, or one of those
-/// started, as a render system sees it ([`ToolCallView::children`]).
+/// started, as a render system sees it ([`ToolRender::children`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChildCall {
     /// How far below the call it is: 0 for one the call started itself.
     pub depth: usize,
-    /// The tool call, or `None` for a model call.
-    pub call: Option<ToolCall>,
+    /// The tool and arguments it ran with, or `None` for a model call.
+    pub call: Option<ToolFunction>,
     /// The tool's name, or the model's catalog reference (`vendor/model`),
     /// or `model` before it is known.
     pub name: String,
@@ -103,10 +112,10 @@ pub enum CallState {
 /// What a hold without a [`Name`] is called.
 pub(crate) const UNNAMED_HOLD: &str = "unnamed hold";
 
-impl<'a> ToolCallView<'a> {
+impl ToolRender {
     /// `call`, answered by `result` if it was, standing as `state`, with
-    /// no facts or output known, in the default colors.
-    pub fn new(call: &'a ToolCall, result: Option<&'a ToolResult>, state: CallState) -> Self {
+    /// no facts, output or item known, in the default colors.
+    pub fn new(call: ToolCall, result: Option<ToolResult>, state: CallState) -> Self {
         Self {
             call,
             result,
@@ -115,7 +124,8 @@ impl<'a> ToolCallView<'a> {
             facts: None,
             took: None,
             output: None,
-            children: &[],
+            children: Vec::new(),
+            item: None,
         }
     }
 
@@ -129,16 +139,17 @@ impl<'a> ToolCallView<'a> {
         self.call.function.arguments.get(key)?.as_str()
     }
 
-    /// The result's text, joined, if the tool answered.
+    /// The result's blocks, joined, if the tool answered: its text, its JSON
+    /// as JSON, and, when it has images, a last line counting them.
     pub fn result_text(&self) -> Option<String> {
-        self.result.map(result_text)
+        self.result.as_ref().map(result_text)
     }
 
     /// Whether the call failed: the tool answered with an error, or the
     /// process it ran did not exit with 0 ([`ExitStatus`]). A stopped
     /// call's result is an error too, which a look draws as its result.
     pub fn failed(&self) -> bool {
-        self.result.is_some_and(|result| result.is_error)
+        self.result.as_ref().is_some_and(|result| result.is_error)
             || self.exit().is_some_and(|exit| !exit.success())
     }
 
@@ -149,7 +160,7 @@ impl<'a> ToolCallView<'a> {
 
     /// How the process the call ran ended, if the tool said.
     fn exit(&self) -> Option<ExitStatus> {
-        self.facts?.get::<ExitStatus>().ok().flatten()
+        self.facts.as_ref()?.get::<ExitStatus>().ok().flatten()
     }
 
     /// The header line: `title` in bold and `detail` dimmed on a band
@@ -185,7 +196,14 @@ impl<'a> ToolCallView<'a> {
             Some(ExitStatus::Killed) => "killed".to_owned(),
             _ => "failed".to_owned(),
         };
-        let (band, state) = match (self.result, &self.state) {
+        // Only a call of a reply the stop cut off has no result: one whose
+        // arguments were still streaming keeps them as they came.
+        let cut = match self.call.function.invalid_arguments {
+            Some(_) => "stopped while it streamed; nothing ran",
+            None => "stopped before it ran",
+        };
+        let (band, state) = match (&self.result, &self.state) {
+            (None, CallState::Stopped) => (self.theme.call_waiting, cut.to_owned()),
             (_, CallState::Stopped) => (self.theme.call_waiting, "stopped".to_owned()),
             (Some(_), _) if self.failed() => (self.theme.call_failed, failure()),
             (_, CallState::Held(holds)) => (
@@ -234,12 +252,14 @@ impl<'a> ToolCallView<'a> {
 
     /// The lines of `text`, the result, without the line that says the
     /// tool cut its output, and that line with the end it is on, when the
-    /// call published [`OutputCut`] (a call of an earlier run has no facts,
-    /// so its marker is a line like any other).
+    /// call published [`OutputCut`] (a call without it, such as one saved
+    /// before calls kept their facts, has its marker as a line like any
+    /// other).
     fn cut_marker<'t>(&self, text: &'t str) -> (Vec<&'t str>, Option<(&'t str, KeptEnd)>) {
         let mut lines: Vec<&str> = text.lines().collect();
         let cut = self
             .facts
+            .as_ref()
             .and_then(|facts| facts.get::<OutputCut>().ok().flatten());
         let marker = cut.and_then(|cut| {
             let line = match cut.kept {
@@ -276,20 +296,21 @@ impl<'a> ToolCallView<'a> {
 /// A note or a delivered text, as a render system sees it: a plugin's
 /// [`Note`](rig_harness::rig_core::conversation::Note), or a text of an entry of the
 /// conversation another author wrote, such as a compaction summary.
-pub struct EntryView<'a> {
+#[derive(Clone, PartialEq)]
+pub struct EntryRender {
     /// The conversation entry, when this is delivered text.
     pub id: Option<MessageId>,
     /// The plugin whose look draws it: the name of the plugin that wrote
     /// it, or empty when no plugin did (an agent, rig).
-    pub plugin: &'a str,
+    pub plugin: String,
     /// What a collapsed one shows in a line: the note's title, or the
     /// author's label.
-    pub title: &'a str,
+    pub title: String,
     /// What it holds; a delivered text without the header the model reads.
-    pub text: &'a str,
+    pub text: String,
 }
 
-impl EntryView<'_> {
+impl EntryRender {
     /// The look of a plugin's entry no render system draws: `⤶` and the title, then
     /// the text.
     pub fn default_lines(&self) -> Vec<Line<'static>> {
@@ -297,7 +318,7 @@ impl EntryView<'_> {
             format!("⤶ {}", self.title),
             Style::new().magenta().bold(),
         )];
-        lines.extend(text_rows(self.text, Style::new().dim()));
+        lines.extend(text_rows(&self.text, Style::new().dim()));
         lines
     }
 }
@@ -329,40 +350,40 @@ impl ContentKind {
 
 /// A content block of a message that is not text, a tool call or a
 /// result.
-#[derive(Clone, Copy, Debug)]
-pub enum ContentBlock<'a> {
+#[derive(Clone, Debug, PartialEq)]
+pub enum RenderContent {
     /// An image, the user's or one the model made.
-    Image(&'a Image),
+    Image(Image),
     /// Audio.
-    Audio(&'a Audio),
+    Audio(Audio),
     /// A video.
-    Video(&'a Video),
+    Video(Video),
     /// A document.
-    Document(&'a Document),
+    Document(DocumentContent),
 }
 
-impl<'a> ContentBlock<'a> {
+impl RenderContent {
     /// A user's block, if it is one.
-    pub(crate) fn of_user(content: &'a UserContent) -> Option<Self> {
+    pub(crate) fn of_user(content: &UserContent) -> Option<Self> {
         match content {
-            UserContent::Image(image) => Some(Self::Image(image)),
-            UserContent::Audio(audio) => Some(Self::Audio(audio)),
-            UserContent::Video(video) => Some(Self::Video(video)),
-            UserContent::Document(document) => Some(Self::Document(document)),
+            UserContent::Image(image) => Some(Self::Image(image.clone())),
+            UserContent::Audio(audio) => Some(Self::Audio(audio.clone())),
+            UserContent::Video(video) => Some(Self::Video(video.clone())),
+            UserContent::Document(document) => Some(Self::Document(document.clone())),
             UserContent::Text(_) | UserContent::ToolResult(_) => None,
         }
     }
 
     /// A reply's block, if it is one.
-    pub(crate) fn of_assistant(content: &'a AssistantContent) -> Option<Self> {
+    pub(crate) fn of_assistant(content: &AssistantContent) -> Option<Self> {
         match content {
-            AssistantContent::Image(image) => Some(Self::Image(image)),
+            AssistantContent::Image(image) => Some(Self::Image(image.clone())),
             _ => None,
         }
     }
 
     /// Its kind.
-    pub fn kind(self) -> ContentKind {
+    pub fn kind(&self) -> ContentKind {
         match self {
             Self::Image(_) => ContentKind::Image,
             Self::Audio(_) => ContentKind::Audio,
@@ -380,22 +401,23 @@ impl<'a> ContentBlock<'a> {
 ///
 /// [`TranscriptItem::Content`]: crate::TranscriptItem::Content
 /// [`DrawnTranscript`]: crate::DrawnTranscript
-pub struct ContentView<'a> {
+#[derive(Clone, PartialEq)]
+pub struct ContentRender {
     /// The message it is in, if the message has an id.
     pub message: Option<MessageId>,
     /// Its place among the message's blocks.
     pub index: usize,
     /// The block.
-    pub block: ContentBlock<'a>,
+    pub content: RenderContent,
     /// Whether the message was written by the model.
     pub assistant: bool,
 }
 
-impl ContentView<'_> {
+impl ContentRender {
     /// The look of a kind no render system draws: its name in brackets, such as
     /// `[image]`.
     pub fn default_lines(&self) -> Vec<Line<'static>> {
-        let name = self.block.kind().name();
+        let name = self.content.kind().name();
         vec![Line::from(format!("  [{name}]")).dim()]
     }
 }
@@ -408,14 +430,24 @@ pub(crate) fn plugin_name(author: &Author) -> &str {
     }
 }
 
-/// A tool result's text, joined.
+/// A tool result's blocks, joined: its text, its JSON as JSON, and a last
+/// line counting its images, which are not drawn.
 pub(crate) fn result_text(result: &ToolResult) -> String {
-    result
-        .content
-        .iter()
-        .filter_map(|content| content.as_text())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut parts: Vec<String> = Vec::new();
+    let mut images = 0;
+    for content in &result.content {
+        match content {
+            ToolResultContent::Text(text) => parts.push(text.text.clone()),
+            ToolResultContent::Json { value } => parts.push(value.to_string()),
+            ToolResultContent::Image(_) => images += 1,
+        }
+    }
+    match images {
+        0 => {}
+        1 => parts.push("[1 image]".to_owned()),
+        images => parts.push(format!("[{images} images]")),
+    }
+    parts.join("\n")
 }
 
 /// The style of a tool result's lines: red for an error, else dimmed.
@@ -458,7 +490,7 @@ fn result_rows<'t>(
 }
 
 /// A line a look draws: styled text, from a [`Line`], or a line of
-/// [`Code`] ([`Code::line`], [`ToolCallView::header_code`]) laid out plain
+/// [`Code`] ([`Code::line`], [`ToolRender::header_code`]) laid out plain
 /// and colored when the line is drawn.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LookLine {
@@ -496,7 +528,9 @@ impl LookLine {
     /// The line as drawn: its code's text in the code's colors, each
     /// colored piece with the style of the laid-out text there laid over
     /// it, such as a diff's shade on the words a line changed. The text is
-    /// the laid-out text, and plain if the code has no colors for it.
+    /// the laid-out text, and plain if the code has no colors for it. A
+    /// plugin drawing look lines outside the transcript, such as in a
+    /// panel of its own, draws these.
     pub fn colored(&self) -> Line<'static> {
         let Some(CodeLine { code, index, at }) = &self.code else {
             return self.line.clone();
@@ -563,93 +597,44 @@ impl LookLine {
 pub(crate) type Decorated = Vec<(String, std::ops::Range<usize>)>;
 
 /// An aside of a conversation, as a render system sees it.
-pub struct AsideView<'a> {
+#[derive(Clone, PartialEq)]
+pub struct AsideRender {
     /// Its id.
     pub id: AsideId,
     /// The aside.
-    pub aside: &'a Aside,
+    pub aside: Aside,
     /// The colors it is drawn in.
     pub theme: Theme,
 }
 
-/// Whose text a [`MessageView`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Role {
-    /// What the user typed.
-    User,
-    /// A text block of a reply, or the reply streaming in.
-    Assistant,
-    /// A reply's reasoning.
-    Reasoning,
+/// The user's text after `›`.
+pub(crate) fn user_lines(text: &str) -> Vec<LookLine> {
+    let lines = text.lines().enumerate();
+    let rows = lines.map(|(index, line)| {
+        let prefix = if index == 0 { "› " } else { "  " };
+        let text = line.replace('\t', "    ");
+        Line::from(vec![Span::from(prefix).dim(), Span::from(text).bold()]).into()
+    });
+    rows.collect()
 }
 
-impl Role {
-    /// Its name: `user`, `assistant` or `reasoning`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Assistant => "assistant",
-            Self::Reasoning => "reasoning",
-        }
-    }
+/// A reply's text as markdown wrapped to `width`, with the labels drawn
+/// inside it ([`TextMark`](crate::TextMark)), each before its byte.
+pub(crate) fn reply_lines(
+    text: &str,
+    marks: &[(usize, Span<'static>)],
+    width: usize,
+    theme: &Theme,
+) -> Vec<LookLine> {
+    markdown::render_marked(text, marks, theme, Some(width))
 }
 
-/// A text of a message, as the transcript draws it.
-pub struct MessageView<'a> {
-    /// Whose text it is.
-    pub role: Role,
-    /// The message it is in; `None` for the reply streaming in.
-    pub message: Option<MessageId>,
-    /// The text's place among the message's content.
-    pub block: usize,
-    /// The text.
-    pub text: &'a str,
-    /// The labels drawn inside it ([`TextMark`](crate::TextMark)), each
-    /// before its byte.
-    pub marks: &'a [(usize, Span<'static>)],
-    /// The width its lines are wrapped to, which a reply's tables are fit
-    /// to.
-    pub width: usize,
-    /// The colors a reply's code, alerts and tables are drawn in.
-    pub theme: Theme,
-}
-
-impl MessageView<'_> {
-    /// The default look: the user's text after `›`, a reply's as markdown
-    /// with its marks, reasoning as dimmed markdown.
-    pub fn default_lines(&self) -> Vec<LookLine> {
-        match self.role {
-            Role::User => {
-                let lines = self.text.lines().enumerate();
-                let rows = lines.map(|(index, line)| {
-                    let prefix = if index == 0 { "› " } else { "  " };
-                    let text = line.replace('\t', "    ");
-                    Line::from(vec![Span::from(prefix).dim(), Span::from(text).bold()]).into()
-                });
-                rows.collect()
-            }
-            Role::Assistant => {
-                markdown::render_marked(self.text, self.marks, &self.theme, Some(self.width))
-            }
-            Role::Reasoning => {
-                let lines = markdown::render(self.text, &self.theme, Some(self.width));
-                let style = Style::new().dim().italic();
-                let lines = lines.into_iter();
-                lines.map(|line| line.patch_style(style)).collect()
-            }
-        }
-    }
-}
-
-/// A message the user or the model wrote, as a render system decorating it
-/// sees it.
-pub struct DecoratedMessage<'a> {
-    /// The message.
-    pub message: &'a Message,
-    /// Its id, when it has one.
-    pub id: Option<MessageId>,
-    /// Its author, when it has one.
-    pub author: Option<&'a Author>,
+/// A reply's reasoning as dimmed, italic markdown wrapped to `width`.
+pub(crate) fn reasoning_lines(text: &str, width: usize, theme: &Theme) -> Vec<LookLine> {
+    let lines = markdown::render(text, theme, Some(width));
+    let style = Style::new().dim().italic();
+    let lines = lines.into_iter();
+    lines.map(|line| line.patch_style(style)).collect()
 }
 
 /// Runs presentation systems for the changed items of one pane or export.
@@ -662,7 +647,10 @@ pub struct TranscriptRender;
 /// phase using their own public sets.
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RenderSystems {
-    /// Replace an item's default lines.
+    /// Replace an item's default lines. A system that replaces a shipped
+    /// look runs after that look's public set: rig-basics' `CodingToolLooks`,
+    /// `SummaryLooks`, `SubagentLooks` and `WelcomeLooks`, or
+    /// [`BuildFailedLooks`](crate::BuildFailedLooks).
     Render,
     /// Add named decorations after its lines.
     Decorate,
@@ -679,7 +667,9 @@ pub struct RenderRevision(pub u64);
 /// Lines of an item and named contributions after them. Contributions are
 /// ordered and names identify row ranges. An item with no lines and no
 /// contributions is hidden; contributions are drawn even when `lines` is
-/// empty. A message's output only adds to it ([`RenderBatch::messages_mut`]).
+/// empty. The transcript draws the lines on the band of what the item is
+/// ([`Theme::user`], [`Theme::tool`], none for a reply); a line with a
+/// background of its own keeps it, as a diff's lines do.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RenderOutput {
     /// The item's unwrapped lines.
@@ -715,162 +705,6 @@ impl RenderOutput {
     }
 }
 
-/// Owned tool input, including synthetic streaming calls and saved calls.
-#[derive(Clone, PartialEq)]
-pub struct ToolRender {
-    /// The tool call.
-    pub call: ToolCall,
-    /// Its result, when available.
-    pub result: Option<ToolResult>,
-    /// Current execution state.
-    pub state: CallState,
-    /// Presentation colors.
-    pub theme: Theme,
-    /// Published tool facts.
-    pub facts: Option<ToolResultContext>,
-    /// Execution duration.
-    pub took: Option<Duration>,
-    /// Live output.
-    pub output: Option<String>,
-    /// Descendant calls.
-    pub children: Vec<ChildCall>,
-}
-
-impl ToolRender {
-    /// Borrow this input for the formatting helpers.
-    pub fn view(&self) -> ToolCallView<'_> {
-        ToolCallView {
-            call: &self.call,
-            result: self.result.as_ref(),
-            state: self.state.clone(),
-            theme: self.theme,
-            facts: self.facts.as_ref(),
-            took: self.took,
-            output: self.output.as_deref(),
-            children: &self.children,
-        }
-    }
-}
-
-/// Owned note or delivered text.
-#[derive(Clone, PartialEq)]
-pub struct EntryRender {
-    /// The conversation entry, when this is delivered text.
-    pub id: Option<MessageId>,
-    /// Author plugin.
-    pub plugin: String,
-    /// Display title.
-    pub title: String,
-    /// Body text.
-    pub text: String,
-}
-
-impl EntryRender {
-    /// Borrow this input for the formatting helpers.
-    pub fn view(&self) -> EntryView<'_> {
-        EntryView {
-            id: self.id,
-            plugin: &self.plugin,
-            title: &self.title,
-            text: &self.text,
-        }
-    }
-}
-
-/// An owned non-text content block.
-#[derive(Clone, PartialEq)]
-pub enum RenderContent {
-    /// An image.
-    Image(Image),
-    /// Audio.
-    Audio(Audio),
-    /// Video.
-    Video(Video),
-    /// A document.
-    Document(Document),
-}
-
-impl RenderContent {
-    /// Borrow the content block.
-    pub fn block(&self) -> ContentBlock<'_> {
-        match self {
-            Self::Image(v) => ContentBlock::Image(v),
-            Self::Audio(v) => ContentBlock::Audio(v),
-            Self::Video(v) => ContentBlock::Video(v),
-            Self::Document(v) => ContentBlock::Document(v),
-        }
-    }
-}
-
-/// Owned content input.
-#[derive(Clone, PartialEq)]
-pub struct ContentRender {
-    /// Message identity, when available.
-    pub message: Option<MessageId>,
-    /// Block index.
-    pub index: usize,
-    /// Content to draw.
-    pub content: RenderContent,
-    /// Whether the model wrote the message.
-    pub assistant: bool,
-}
-
-impl ContentRender {
-    /// Borrow this input for the formatting helpers.
-    pub fn view(&self) -> ContentView<'_> {
-        ContentView {
-            message: self.message,
-            index: self.index,
-            block: self.content.block(),
-            assistant: self.assistant,
-        }
-    }
-}
-
-/// Owned aside input.
-#[derive(Clone, PartialEq)]
-pub struct AsideRender {
-    /// Aside identity.
-    pub id: AsideId,
-    /// Aside value and author.
-    pub aside: Aside,
-    /// Presentation colors.
-    pub theme: Theme,
-}
-
-impl AsideRender {
-    /// Borrow this input for the formatting helpers.
-    pub fn view(&self) -> AsideView<'_> {
-        AsideView {
-            id: self.id,
-            aside: &self.aside,
-            theme: self.theme,
-        }
-    }
-}
-
-/// Owned message input for message decorations.
-#[derive(Clone, PartialEq)]
-pub struct MessageRender {
-    /// Message value.
-    pub message: Message,
-    /// Message identity, when available.
-    pub id: Option<MessageId>,
-    /// Message author.
-    pub author: Option<Author>,
-}
-
-impl MessageRender {
-    /// Borrow this input for the formatting helpers.
-    pub fn view(&self) -> DecoratedMessage<'_> {
-        DecoratedMessage {
-            message: &self.message,
-            id: self.id,
-            author: self.author.as_ref(),
-        }
-    }
-}
-
 /// The input of one render request.
 #[derive(Clone, PartialEq)]
 pub enum RenderInput {
@@ -882,8 +716,19 @@ pub enum RenderInput {
     Content(ContentRender),
     /// Non-note aside.
     Aside(AsideRender),
-    /// Message decorations.
-    Message(MessageRender),
+}
+
+impl RenderInput {
+    /// The lines it is drawn as without a render system.
+    fn default_lines(&self) -> Vec<LookLine> {
+        let lines = match self {
+            Self::Tool(call) => return call.default_lines(),
+            Self::Entry(entry) => entry.default_lines(),
+            Self::Content(content) => content.default_lines(),
+            Self::Aside(_) => Vec::new(),
+        };
+        lines.into_iter().map(LookLine::from).collect()
+    }
 }
 
 /// An item's identity within one batch. Message ordinals distinguish values
@@ -901,8 +746,6 @@ pub enum RenderKey {
     Content(usize, usize),
     /// Message ordinal and delivered text block index.
     Entry(usize, usize),
-    /// Message ordinal.
-    Message(usize),
 }
 
 /// Public input and output of an item that needs rendering.
@@ -971,9 +814,7 @@ impl RenderBatch {
         self.requests
             .values_mut()
             .filter_map(move |r| match &r.input {
-                RenderInput::Content(v) if v.content.block().kind() == kind => {
-                    Some((v, &mut r.output))
-                }
+                RenderInput::Content(v) if v.content.kind() == kind => Some((v, &mut r.output)),
                 _ => None,
             })
     }
@@ -988,15 +829,6 @@ impl RenderBatch {
                 RenderInput::Aside(v) if v.aside.kind == kind => Some((v, &mut r.output)),
                 _ => None,
             })
-    }
-    /// Messages that can receive decorations. A message request's `lines`
-    /// start empty and are drawn after the message, as an unnamed
-    /// decoration; they cannot hide the message.
-    pub fn messages_mut(&mut self) -> impl Iterator<Item = (&MessageRender, &mut RenderOutput)> {
-        self.requests.values_mut().filter_map(|r| match &r.input {
-            RenderInput::Message(v) => Some((v, &mut r.output)),
-            _ => None,
-        })
     }
 }
 
@@ -1132,14 +964,17 @@ impl Renderers {
         changed
     }
 
+    /// The lines of the item `key` and its decorations. Only the collect
+    /// pass builds its `input`, the finish pass draws the batch's output.
     fn output(
         &self,
         key: RenderKey,
-        input: RenderInput,
-        lines: Vec<LookLine>,
+        input: impl FnOnce() -> RenderInput,
     ) -> (Vec<LookLine>, Decorated) {
         match self.pass {
             Pass::Collect => {
+                let input = input();
+                let lines = input.default_lines();
                 let place = self.place.get();
                 if matches!(place, Place::Outside(_))
                     && let Some(previous) = self
@@ -1161,125 +996,71 @@ impl Renderers {
                 (lines, Vec::new())
             }
             Pass::Finish => {
-                let batch = self.batch.borrow();
-                let cached = self.cached.borrow();
-                let request = batch.requests.get(&key).or_else(|| cached.get(&key));
-                request.map_or((lines, Vec::new()), |request| request.output.drawn())
+                let drawn = {
+                    let batch = self.batch.borrow();
+                    let cached = self.cached.borrow();
+                    let request = batch.requests.get(&key).or_else(|| cached.get(&key));
+                    request.map(|request| request.output.drawn())
+                };
+                drawn.unwrap_or_else(|| (input().default_lines(), Vec::new()))
             }
         }
     }
 
-    pub(crate) fn call_decorated(&self, view: &ToolCallView<'_>) -> (Vec<LookLine>, Decorated) {
-        let input = ToolRender {
-            call: view.call.clone(),
-            result: view.result.cloned(),
-            state: view.state.clone(),
-            theme: view.theme,
-            facts: view.facts.cloned(),
-            took: view.took,
-            output: view.output.map(str::to_owned),
-            children: view.children.to_vec(),
-        };
+    /// The lines of the call `call` builds and its decorations.
+    pub(crate) fn call_decorated(
+        &self,
+        call: impl FnOnce() -> ToolRender,
+    ) -> (Vec<LookLine>, Decorated) {
         let key = match self.place.get() {
             Place::Message { index, block } => RenderKey::Tool(index, block),
             Place::Outside(at) => RenderKey::Streaming(at),
         };
-        self.output(key, RenderInput::Tool(input), view.default_lines())
+        self.output(key, || RenderInput::Tool(call()))
     }
 
-    /// A delivered text's lines; only messages hold one.
-    pub(crate) fn entry(&self, view: &EntryView<'_>) -> Vec<LookLine> {
+    /// The lines of the delivered text `entry` builds; only messages hold
+    /// one.
+    pub(crate) fn entry(&self, entry: impl FnOnce() -> EntryRender) -> Vec<LookLine> {
         match self.in_message() {
-            Some((index, block)) => self.entry_at(RenderKey::Entry(index, block), view),
-            None => view
-                .default_lines()
-                .into_iter()
-                .map(LookLine::from)
-                .collect(),
+            Some((index, block)) => self.entry_at(RenderKey::Entry(index, block), entry),
+            None => RenderInput::Entry(entry()).default_lines(),
         }
     }
 
-    fn entry_at(&self, key: RenderKey, view: &EntryView<'_>) -> Vec<LookLine> {
-        let input = EntryRender {
-            id: view.id,
-            plugin: view.plugin.to_owned(),
-            title: view.title.to_owned(),
-            text: view.text.to_owned(),
-        };
-        let lines = view.default_lines().into_iter().map(LookLine::from);
-        self.output(key, RenderInput::Entry(input), lines.collect())
-            .0
+    fn entry_at(&self, key: RenderKey, entry: impl FnOnce() -> EntryRender) -> Vec<LookLine> {
+        self.output(key, || RenderInput::Entry(entry())).0
     }
 
     /// A content block's lines; only messages hold one.
-    pub(crate) fn content(&self, view: &ContentView<'_>) -> Vec<LookLine> {
-        let lines = view
-            .default_lines()
-            .into_iter()
-            .map(LookLine::from)
-            .collect();
+    pub(crate) fn content(&self, content: ContentRender) -> Vec<LookLine> {
         let Some((index, _)) = self.in_message() else {
-            return lines;
+            return RenderInput::Content(content).default_lines();
         };
-        let content = match view.block {
-            ContentBlock::Image(v) => RenderContent::Image(v.clone()),
-            ContentBlock::Audio(v) => RenderContent::Audio(v.clone()),
-            ContentBlock::Video(v) => RenderContent::Video(v.clone()),
-            ContentBlock::Document(v) => RenderContent::Document(v.clone()),
-        };
-        let input = ContentRender {
-            message: view.message,
-            index: view.index,
-            content,
-            assistant: view.assistant,
-        };
-        self.output(
-            RenderKey::Content(index, view.index),
-            RenderInput::Content(input),
-            lines,
-        )
-        .0
+        let key = RenderKey::Content(index, content.index);
+        self.output(key, || RenderInput::Content(content)).0
     }
 
-    pub(crate) fn aside(&self, view: &AsideView<'_>) -> Option<Vec<LookLine>> {
-        let key = RenderKey::Aside(view.id);
-        if let Some(note) = Note::of(view.aside) {
-            return Some(self.entry_at(
-                key,
-                &EntryView {
-                    id: None,
-                    plugin: plugin_name(&view.aside.author),
-                    title: &note.title,
-                    text: &note.text,
-                },
-            ));
+    /// The lines of the aside `id` in `theme`'s colors: a note's as an entry's.
+    pub(crate) fn aside(&self, id: AsideId, aside: &Aside, theme: Theme) -> Vec<LookLine> {
+        let key = RenderKey::Aside(id);
+        if let Some(note) = Note::of(aside) {
+            let entry = EntryRender {
+                id: None,
+                plugin: plugin_name(&aside.author).to_owned(),
+                title: note.title,
+                text: note.text,
+            };
+            return self.entry_at(key, || entry);
         }
-        let input = AsideRender {
-            id: view.id,
-            aside: view.aside.clone(),
-            theme: view.theme,
+        let input = || {
+            RenderInput::Aside(AsideRender {
+                id,
+                aside: aside.clone(),
+                theme,
+            })
         };
-        Some(self.output(key, RenderInput::Aside(input), Vec::new()).0)
-    }
-
-    /// A message's decorations; none outside a message.
-    pub(crate) fn message_decorations(
-        &self,
-        view: &DecoratedMessage<'_>,
-    ) -> (Vec<LookLine>, Decorated) {
-        let Some((index, _)) = self.in_message() else {
-            return (Vec::new(), Vec::new());
-        };
-        let input = MessageRender {
-            message: view.message.clone(),
-            id: view.id,
-            author: view.author.cloned(),
-        };
-        self.output(
-            RenderKey::Message(index),
-            RenderInput::Message(input),
-            Vec::new(),
-        )
+        self.output(key, input).0
     }
 }
 

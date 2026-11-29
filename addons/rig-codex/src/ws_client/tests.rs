@@ -24,7 +24,7 @@ async fn assert_unsupported_capabilities(mut connection: impl WebSocketConnectio
         .await
         .expect_err("an omitted ready-read capability must refuse");
     match &ready_error {
-        Error::Instance(inner) => assert_eq!(
+        Error::Permanent(inner) => assert_eq!(
             inner.downcast_ref::<UnsupportedCapability>(),
             Some(&UnsupportedCapability {
                 capability: "recv_ready",
@@ -40,7 +40,7 @@ async fn assert_unsupported_capabilities(mut connection: impl WebSocketConnectio
         .await
         .expect_err("an omitted flush capability must refuse");
     match &flush_error {
-        Error::Instance(inner) => assert_eq!(
+        Error::Permanent(inner) => assert_eq!(
             inner.downcast_ref::<UnsupportedCapability>(),
             Some(&UnsupportedCapability {
                 capability: "flush",
@@ -106,7 +106,7 @@ async fn boxed_connection_forwards_every_ready_outcome_and_errors() {
         ReadyFrame::Ended,
     ];
     let mut ready_results: Vec<_> = outcomes.iter().cloned().map(Ok).collect();
-    ready_results.push(Err(Error::instance(std::io::Error::from(
+    ready_results.push(Err(Error::transient(std::io::Error::from(
         std::io::ErrorKind::ConnectionReset,
     ))));
     let mut connection: BoxedWebSocketConnection = Box::new(ConnectionWithCapabilities {
@@ -127,7 +127,7 @@ async fn boxed_connection_forwards_every_ready_outcome_and_errors() {
         .await
         .expect_err("the override's ready-read error must survive boxing");
     match error {
-        Error::Instance(inner) => assert_eq!(
+        Error::Transient(inner) => assert_eq!(
             inner
                 .downcast_ref::<std::io::Error>()
                 .expect("the override's concrete error type must survive")

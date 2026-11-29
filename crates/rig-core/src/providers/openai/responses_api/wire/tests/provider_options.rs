@@ -9,8 +9,8 @@ use crate::completion::{ProviderOptions, ReplayTarget};
 use crate::providers::chatgpt::extension::{ChatGptExt, ChatGptExtras, ChatGptOptions};
 use crate::providers::openai::extension::{
     AccessPrograms, ContextManagement, CyberAccess, Include, ItemPhase, OpenAiExt, OpenAiExtras,
-    OpenAiOptions, OpenAiResponsesOptions, OpenAiShared, ReasoningContext, ReasoningMode,
-    ReasoningSummary, Truncation,
+    OpenAiOptions, OpenAiResponsesOptions, OpenAiShared, PromptCacheOptions, ReasoningContext,
+    ReasoningMode, ReasoningSummary, Truncation,
 };
 use crate::providers::openai::responses_api::Delivery;
 use crate::providers::openai::{GPT_5_6, GPT_5_6_SOL, GPT_6_SOL};
@@ -443,6 +443,44 @@ fn chatgpt_access_programs_reaches_the_body() {
     );
 }
 
+/// On ChatGPT the mapped cache retention sends nothing: the backend drops
+/// `CacheRetention::Long`. The typed `prompt_cache_options` is the route
+/// there, and it builds the object raw `additional_params` would: the same
+/// body, with its `ttl` and comparison id and no `prompt_cache_retention`.
+#[test]
+fn chatgpt_prompt_cache_options_reach_the_request_typed_and_through_additional_params() {
+    let wire = chatgpt();
+    let mapped = body(
+        &wire,
+        GenerationOptions::default().cache(CacheRetention::Long),
+        ProviderOptions::new(),
+    );
+    assert!(mapped.get("prompt_cache_options").is_none(), "{mapped}");
+    let typed = body(
+        &wire,
+        GenerationOptions::default(),
+        entry::<ChatGptExt>(
+            &ChatGptOptions::default().prompt_cache_options(
+                PromptCacheOptions::default()
+                    .ttl("12h")
+                    .comparison_response_id("resp_0"),
+            ),
+        ),
+    );
+    let raw = prepared_body_of(
+        &wire,
+        prompt().additional_params(json!({
+            "prompt_cache_options": {"ttl": "12h", "comparison_response_id": "resp_0"}
+        })),
+    );
+    assert_eq!(typed, raw);
+    assert_eq!(
+        typed["prompt_cache_options"],
+        json!({"ttl": "12h", "comparison_response_id": "resp_0"})
+    );
+    assert!(typed.get("prompt_cache_retention").is_none());
+}
+
 /// A mapped effort asks ChatGPT for an `auto` summary, which a raw
 /// `reasoning.summary` overrides; reasoning off or unset asks for none, and
 /// plain OpenAI keeps its opt-in.
@@ -563,8 +601,8 @@ async fn openai_extras_of_an_incomplete_unary_recording() {
         .expect("the reply is OpenAI's")
         .expect("the reply holds the extras");
     assert_eq!(
-        extras.incomplete_reason.as_deref(),
-        Some("max_output_tokens")
+        extras.incomplete_reason,
+        Some(crate::providers::openai::extension::IncompleteReason::MaxOutputTokens)
     );
     assert_eq!(extras.reasoning_effort.as_deref(), Some("low"));
     assert_eq!(extras.reasoning_summary.as_deref(), Some("detailed"));

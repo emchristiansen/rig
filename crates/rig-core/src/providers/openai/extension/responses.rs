@@ -37,7 +37,9 @@ pub struct OpenAiResponsesOptions {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub context_management: Vec<ContextManagement>,
     /// `prompt_cache_options.comparison_response_id`, merged beside the
-    /// `ttl` and `mode` that `GenerationOptions::cache` sends.
+    /// `ttl` and `mode` that `GenerationOptions::cache` sends. On this route
+    /// leave its `ttl` unset: the cache retention sends it,
+    /// and a typed `ttl` here would win over it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_options: Option<PromptCacheOptions>,
     /// `background`: run the response asynchronously. HTTP only: a
@@ -120,9 +122,12 @@ impl OpenAiResponsesOptions {
     /// Send `prompt_cache_options.comparison_response_id`.
     #[must_use]
     pub fn prompt_cache_comparison(mut self, response_id: impl Into<String>) -> Self {
-        self.prompt_cache_options = Some(PromptCacheOptions {
-            comparison_response_id: Some(response_id.into()),
-        });
+        self.prompt_cache_options = Some(
+            self.prompt_cache_options
+                .take()
+                .unwrap_or_default()
+                .comparison_response_id(response_id),
+        );
         self
     }
 
@@ -274,7 +279,7 @@ impl ContextManagement {
 }
 
 /// The `prompt_cache_options` fields `GenerationOptions::cache` does not
-/// send.
+/// send, and its `ttl` for a route the cache retention does not reach.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct PromptCacheOptions {
@@ -282,6 +287,29 @@ pub struct PromptCacheOptions {
     /// one is compared with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comparison_response_id: Option<String>,
+    /// `ttl`: how long the provider keeps the prompt, as the wire spells it
+    /// (`"12h"`). On OpenAI's Responses route `GenerationOptions::cache`
+    /// sends it (`CacheRetention::Long` is `"12h"`), so leave it unset there.
+    /// The ChatGPT backend drops `CacheRetention::Long`; there this field is
+    /// the typed way to send it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
+}
+
+impl PromptCacheOptions {
+    /// Send `comparison_response_id`.
+    #[must_use]
+    pub fn comparison_response_id(mut self, response_id: impl Into<String>) -> Self {
+        self.comparison_response_id = Some(response_id.into());
+        self
+    }
+
+    /// Send `ttl`, spelled as the wire spells it, such as `"12h"`.
+    #[must_use]
+    pub fn ttl(mut self, ttl: impl Into<String>) -> Self {
+        self.ttl = Some(ttl.into());
+        self
+    }
 }
 
 /// The access programs a request runs under.
@@ -319,8 +347,68 @@ pub struct ItemPhase {
     /// The item's `id`.
     pub id: String,
     /// The item's `phase`, such as `final_answer`, when it names one.
-    #[serde(default)]
     pub phase: Option<String>,
+}
+
+/// Why a Responses reply ended `incomplete`: its
+/// `incomplete_details.reason`. A reason this enum does not name is
+/// [`Self::Other`], in the provider's own spelling.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum IncompleteReason {
+    /// `max_output_tokens`: the output-token limit cut the reply.
+    MaxOutputTokens,
+    /// `content_filter`: the provider filtered the reply.
+    ContentFilter,
+    /// `max_messages`: the reply reached the most messages it may hold.
+    MaxMessages,
+    /// `steered`: the reply was steered away mid-turn (Codex).
+    Steered,
+    /// `interrupted`: the reply was interrupted before it ended (Codex;
+    /// undocumented, but the Codex client reads it).
+    Interrupted,
+    /// Another reason, such as `max_tool_calls`, as the provider spells it.
+    Other(String),
+}
+
+impl IncompleteReason {
+    /// The reason `reason` names, as `incomplete_details.reason` spells it.
+    pub fn from_wire(reason: &str) -> Self {
+        match reason {
+            "max_output_tokens" => Self::MaxOutputTokens,
+            "content_filter" => Self::ContentFilter,
+            "max_messages" => Self::MaxMessages,
+            "steered" => Self::Steered,
+            "interrupted" => Self::Interrupted,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+
+    /// The reason as the wire spells it.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::MaxOutputTokens => "max_output_tokens",
+            Self::ContentFilter => "content_filter",
+            Self::MaxMessages => "max_messages",
+            Self::Steered => "steered",
+            Self::Interrupted => "interrupted",
+            Self::Other(reason) => reason,
+        }
+    }
+
+    /// The reason of a reply whose `incomplete_details.reason` is `reason`;
+    /// none for an absent or empty one.
+    pub(crate) fn of(reason: Option<&str>) -> Option<Self> {
+        reason
+            .filter(|reason| !reason.is_empty())
+            .map(Self::from_wire)
+    }
+}
+
+impl std::fmt::Display for IncompleteReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// The fields a Responses reply's envelope carries, as the OpenAI and
@@ -332,7 +420,7 @@ pub(crate) struct Envelope {
     pub(crate) reasoning_mode: Option<String>,
     pub(crate) reasoning_context: Option<String>,
     pub(crate) prompt_cache_retention: Option<String>,
-    pub(crate) incomplete_reason: Option<String>,
+    pub(crate) incomplete_reason: Option<IncompleteReason>,
     pub(crate) phases: Option<Vec<ItemPhase>>,
 }
 
@@ -360,7 +448,9 @@ impl Envelope {
             reasoning_mode: reasoning("mode")?,
             reasoning_context: reasoning("context")?,
             prompt_cache_retention: reply_field(raw, "/prompt_cache_retention")?,
-            incomplete_reason: reply_field(raw, "/incomplete_details/reason")?,
+            incomplete_reason: IncompleteReason::of(
+                reply_field::<String>(raw, "/incomplete_details/reason")?.as_deref(),
+            ),
             phases: (!messages.is_empty()).then_some(messages),
         })
     }

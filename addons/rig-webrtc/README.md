@@ -12,11 +12,11 @@ A call needs HTTPS to create it and a secure websocket for its control socket. T
 
 ```toml
 [dependencies]
-rig-core = "0.46"
-rig-live = { version = "0.46", features = ["websocket"] }
-rig-reqwest = "0.46"
-rig-tungstenite = "0.46"
-rig-webrtc = "0.46"
+rig-core = "0.47"
+rig-live = { version = "0.47", features = ["websocket"] }
+rig-reqwest = "0.47"
+rig-tungstenite = "0.47"
+rig-webrtc = "0.47"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```

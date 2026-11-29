@@ -398,13 +398,14 @@ async fn a_frame_this_crate_cannot_decode_is_committed_as_supplied() {
     observation.inspect(|view| assert_eq!(view.committed_prefix, data.as_slice()));
 }
 
-/// A reply of a success status other than 200 is one Rig's driver does not
+/// A reply of a status that is not a success, which a transport returns as
+/// a response rather than as an error, is one Rig's driver does not
 /// stream: it is refused with its whole body in Rig's error, as an ordinary
 /// stream refuses it, and none of it is captured, whatever it holds: a
 /// terminal event with bytes after it, or more events than the driver reads
 /// chunks of a refused reply.
 #[tokio::test]
-async fn a_success_status_the_driver_does_not_stream_is_refused_whole_and_not_captured() {
+async fn a_status_the_driver_does_not_stream_is_refused_whole_and_not_captured() {
     use rig_http::test_utils::NonSuccessStreamingClient;
     let terminal_and_tail = {
         let mut body = String::from_utf8(sse(&turn_data()).to_vec()).expect("text");
@@ -431,7 +432,7 @@ async fn a_success_status_the_driver_does_not_stream_is_refused_whole_and_not_ca
                 http::HeaderValue::from_static("text/event-stream"),
             );
             NonSuccessStreamingClient {
-                status: StatusCode::CREATED,
+                status: StatusCode::SERVICE_UNAVAILABLE,
                 headers,
                 body: Bytes::from(body.clone()),
             }
@@ -450,12 +451,15 @@ async fn a_success_status_the_driver_does_not_stream_is_refused_whole_and_not_ca
         assert!(matches!(items.as_slice(), [Err(_)]), "{items:?}");
         observation.inspect(|view| {
             let head = view.reply_head.expect("the refused reply's head");
-            assert_eq!(head.status, StatusCode::CREATED);
+            assert_eq!(head.status, StatusCode::SERVICE_UNAVAILABLE);
             assert!(!head.accepted_sse);
             assert!(view.committed_prefix.is_empty());
             assert!(view.capture_fault.is_none());
             let error = view.native_error.expect("Rig's error is kept");
-            assert_eq!(error.provider_response_status(), Some(StatusCode::CREATED));
+            assert_eq!(
+                error.provider_response_status(),
+                Some(StatusCode::SERVICE_UNAVAILABLE)
+            );
             assert_eq!(error.provider_response_body(), Some(kept));
             assert_eq!(error.to_string(), expected.to_string());
             assert_eq!(error.report(), expected.report());
@@ -535,34 +539,26 @@ fn unscripted() -> http_client::Error {
 }
 
 impl HttpClientExt for CountingClient {
-    fn send<T, U>(
+    fn send(
         &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
+        _req: Request<Bytes>,
+    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
     {
         std::future::ready(Err(unscripted()))
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         _req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
+    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
     {
         std::future::ready(Err(unscripted()))
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
+        _req: Request<Bytes>,
+    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
         let headers = self.headers.clone();
         let polls = self.body_polls.clone();
         let mut chunk = Some(self.body.clone());
@@ -767,7 +763,7 @@ async fn a_bounded_ledger_leaves_a_refused_reply_to_its_own_error() {
             http::HeaderValue::from_static("text/event-stream"),
         );
         NonSuccessStreamingClient {
-            status: StatusCode::CREATED,
+            status: StatusCode::SERVICE_UNAVAILABLE,
             headers,
             body: Bytes::from(body.clone()),
         }
@@ -792,7 +788,10 @@ async fn a_bounded_ledger_leaves_a_refused_reply_to_its_own_error() {
             assert!(view.committed_prefix.is_empty());
             assert!(view.capture_fault.is_none());
             let error = view.native_error.expect("Rig's error is kept");
-            assert_eq!(error.provider_response_status(), Some(StatusCode::CREATED));
+            assert_eq!(
+                error.provider_response_status(),
+                Some(StatusCode::SERVICE_UNAVAILABLE)
+            );
             assert_eq!(error.provider_response_body(), Some(body.as_str()));
             assert_eq!(error.to_string(), expected.to_string());
             assert_eq!(error.report(), expected.report());

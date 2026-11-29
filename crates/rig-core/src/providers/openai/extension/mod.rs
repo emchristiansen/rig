@@ -33,9 +33,9 @@ pub use chat::{
 };
 pub(crate) use responses::Envelope;
 pub use responses::{
-    AccessPrograms, ContextManagement, CyberAccess, Include, ItemPhase, OpenAiResponsesOptions,
-    PromptCacheOptions, ReasoningContext, ReasoningMode, ReasoningOptions, ReasoningSummary,
-    Truncation,
+    AccessPrograms, ContextManagement, CyberAccess, Include, IncompleteReason, ItemPhase,
+    OpenAiResponsesOptions, PromptCacheOptions, ReasoningContext, ReasoningMode, ReasoningOptions,
+    ReasoningSummary, Truncation,
 };
 
 /// OpenAI's provider extension, keyed by
@@ -266,9 +266,9 @@ pub struct OpenAiExtras {
     pub reasoning_context: Option<String>,
     /// `/prompt_cache_retention` on Responses: `in_memory` or `24h`.
     pub prompt_cache_retention: Option<String>,
-    /// `/incomplete_details/reason` on Responses, such as
-    /// `max_output_tokens`.
-    pub incomplete_reason: Option<String>,
+    /// `/incomplete_details/reason` on Responses, typed, such as
+    /// [`IncompleteReason::MaxOutputTokens`].
+    pub incomplete_reason: Option<IncompleteReason>,
     /// The `phase` of each `message` item in `/output` on Responses, in
     /// order; `None` when the output holds no message.
     pub phases: Option<Vec<ItemPhase>>,

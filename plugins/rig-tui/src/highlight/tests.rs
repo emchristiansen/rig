@@ -16,7 +16,7 @@ fn whole(text: &str, path: &str) -> Vec<Vec<Span<'static>>> {
         return Vec::new();
     };
     let mut parser = HighlightLines::new(syntax, &THEME);
-    let lines = LinesWithEndings::from(text).map(|line| spans(&mut parser, line));
+    let lines = rig_markdown::code::lines(text).map(|line| spans(&mut parser, line));
     lines.map(Option::unwrap_or_default).collect()
 }
 
@@ -40,6 +40,17 @@ fn colored(code: &Code) -> usize {
 /// The texts of the kept codes, oldest first.
 fn kept() -> Vec<String> {
     KEPT.with_borrow(|kept| kept.iter().map(|code| code.0.text.clone()).collect())
+}
+
+/// A grammar warm-up whose thread cannot start leaves the grammars to load
+/// when code is first drawn.
+#[test]
+fn code_is_colored_when_the_warm_up_cannot_start() {
+    // A stack no system can give: the loader thread really fails to start.
+    warm_up(std::thread::Builder::new().stack_size(usize::MAX / 2));
+    let code = Code::new("fn main() {}\n", Language::File("a.rs"));
+    let spans = code.spans(0).unwrap_or_default();
+    assert!(spans.iter().any(|span| span.style.fg.is_some()));
 }
 
 #[test]
