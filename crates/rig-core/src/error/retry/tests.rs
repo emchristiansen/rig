@@ -130,3 +130,49 @@ fn a_retry_after_date_names_the_wait() {
     let now = UNIX_EPOCH + Duration::from_secs(784_111_770);
     assert_eq!(dated.retry_after(now), Some(Duration::from_secs(7)));
 }
+
+/// A report whose provider reply is `body`, delivered with no status and no
+/// headers, as a stream's error event is.
+fn streamed(body: &str) -> ErrorReport {
+    let mut report = report(body);
+    report.provider_response = Some(ProviderResponseError::from_body(body));
+    report
+}
+
+/// The Codex backend's stream `error` event (as sent on 2026-11-18, when
+/// overloaded) nests its wait in a `headers` object under `error`:
+/// `retry-after-ms` is read before `retry-after`, as in real headers.
+#[test]
+fn the_wait_in_a_stream_error_events_own_headers_is_read() {
+    let now = SystemTime::now();
+    let overloaded = streamed(
+        r#"{"type":"error","sequence_number":3,"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","param":null,"code":"server_is_overloaded","headers":{"retry-after":"327","retry-after-ms":"327000"}}}"#,
+    );
+    assert_eq!(overloaded.retry_after(now), Some(Duration::from_secs(327)));
+    let seconds_only = streamed(r#"{"error":{"headers":{"Retry-After":"12"}}}"#);
+    assert_eq!(seconds_only.retry_after(now), Some(Duration::from_secs(12)));
+    let number = streamed(r#"{"error":{"headers":{"retry-after-ms":1500}}}"#);
+    assert_eq!(number.retry_after(now), Some(Duration::from_millis(1500)));
+    let failed = streamed(
+        r#"{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","headers":{"retry-after":"5"}}}}"#,
+    );
+    assert_eq!(failed.retry_after(now), Some(Duration::from_secs(5)));
+    assert_eq!(streamed(r#"{"error":{"code":"x"}}"#).retry_after(now), None);
+}
+
+/// The reply's real headers outrank the ones its body names.
+#[test]
+fn real_headers_outrank_the_bodys_headers() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("retry-after", http::HeaderValue::from_static("3"));
+    let body = r#"{"error":{"headers":{"retry-after":"327"}}}"#;
+    let mut both = report(body);
+    both.provider_response = Some(
+        ProviderResponseError::new(http::StatusCode::SERVICE_UNAVAILABLE, body)
+            .with_headers(Some(headers)),
+    );
+    assert_eq!(
+        both.retry_after(SystemTime::now()),
+        Some(Duration::from_secs(3))
+    );
+}

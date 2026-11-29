@@ -11,7 +11,10 @@ const CONTEXT_OVERFLOW: &str = "context_length_exceeded";
 
 impl ErrorReport {
     /// The wait the provider asked for, as of `now`: the `retry-after-ms`
-    /// header (OpenAI), else `retry-after` in seconds or as an HTTP date,
+    /// header (OpenAI), else `retry-after` in seconds or as an HTTP date;
+    /// else the same two in a `headers` object the body's error carries, as
+    /// the Codex backend's stream `error` event nests them
+    /// (`{"type":"error","error":{..,"headers":{"retry-after":"327"}}}`);
     /// else a hint in the body: Gemini's `"retryDelay": "2s"` or OpenAI's
     /// "try again in 1.5s" or "try again in 6m0s".
     pub fn retry_after(&self, now: SystemTime) -> Option<Duration> {
@@ -21,21 +24,14 @@ impl ErrorReport {
                 .and_then(|value| value.to_str().ok())
                 .map(str::trim)
         };
-        if let Some(millis) = header("retry-after-ms").and_then(|value| value.parse::<f64>().ok()) {
-            return seconds(millis / 1000.0);
+        if let Some(wait) = header_wait(header, now) {
+            return Some(wait);
         }
-        if let Some(value) = header("retry-after") {
-            return match value.parse::<f64>() {
-                Ok(secs) => seconds(secs),
-                Err(_) => httpdate::parse_http_date(value)
-                    .ok()
-                    .map(|at| at.duration_since(now).unwrap_or_default()),
-            };
+        let body = self.provider_response_body().unwrap_or(&self.message);
+        if let Some(wait) = body_headers_wait(body, now) {
+            return Some(wait);
         }
-        let body = self
-            .provider_response_body()
-            .unwrap_or(&self.message)
-            .to_ascii_lowercase();
+        let body = body.to_ascii_lowercase();
         ["\"retrydelay\"", "try again in "]
             .iter()
             .find_map(|marker| {
@@ -112,6 +108,50 @@ fn says_rate_limit(text: &str) -> bool {
         || text.starts_with("service unavailable:")
         || text.contains("rate limit")
         || text.contains("too many requests")
+}
+
+/// The wait the `retry-after-ms` and `retry-after` values `header` reads
+/// ask for, as of `now`: milliseconds, else seconds or an HTTP date.
+fn header_wait<'a>(header: impl Fn(&str) -> Option<&'a str>, now: SystemTime) -> Option<Duration> {
+    if let Some(millis) = header("retry-after-ms").and_then(|value| value.parse::<f64>().ok()) {
+        return seconds(millis / 1000.0);
+    }
+    let value = header("retry-after")?;
+    match value.parse::<f64>() {
+        Ok(secs) => seconds(secs),
+        Err(_) => httpdate::parse_http_date(value)
+            .ok()
+            .map(|at| at.duration_since(now).unwrap_or_default()),
+    }
+}
+
+/// The wait the `headers` object of the error `body` carries asks for: at
+/// `error.headers` (a stream `error` event or an error envelope) or
+/// `response.error.headers` (a `response.failed` event). Header names are
+/// matched in any case; a value is a string or a number.
+fn body_headers_wait(body: &str, now: SystemTime) -> Option<Duration> {
+    let doc: serde_json::Value = serde_json::from_str(body).ok()?;
+    let headers = ["/error/headers", "/response/error/headers"]
+        .iter()
+        .find_map(|pointer| doc.pointer(pointer).and_then(serde_json::Value::as_object))?;
+    let values: Vec<(String, String)> = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let value = match value {
+                serde_json::Value::String(text) => text.trim().to_owned(),
+                serde_json::Value::Number(number) => number.to_string(),
+                _ => return None,
+            };
+            Some((name.to_ascii_lowercase(), value))
+        })
+        .collect();
+    let header = |name: &str| {
+        values
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    header_wait(header, now)
 }
 
 /// `secs` as a duration, when it is a sane one.
