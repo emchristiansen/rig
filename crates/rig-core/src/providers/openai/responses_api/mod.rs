@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
+pub mod error_code;
 pub mod streaming;
 pub mod websocket;
 pub mod wire;

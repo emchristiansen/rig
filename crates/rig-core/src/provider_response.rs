@@ -271,6 +271,8 @@ const TRANSIENT: &[&str] = &[
     "server_error",
     "server_is_overloaded",
     "slow_down",
+    // The ChatGPT plan's usage limit: spent until it resets, then served.
+    "usage_limit_reached",
     "unavailable",
     "resource_exhausted",
     "deadline_exceeded",
