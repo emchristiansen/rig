@@ -601,8 +601,8 @@ async fn openai_extras_of_an_incomplete_unary_recording() {
         .expect("the reply is OpenAI's")
         .expect("the reply holds the extras");
     assert_eq!(
-        extras.incomplete_reason.as_deref(),
-        Some("max_output_tokens")
+        extras.incomplete_reason,
+        Some(crate::providers::openai::extension::IncompleteReason::MaxOutputTokens)
     );
     assert_eq!(extras.reasoning_effort.as_deref(), Some("low"));
     assert_eq!(extras.reasoning_summary.as_deref(), Some("detailed"));

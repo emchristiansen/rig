@@ -24,6 +24,7 @@ use crate::json_utils::remove_preserving_order;
 use crate::message::{Source, SourceLocation};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
+use crate::providers::openai::extension::IncompleteReason;
 use crate::providers::openai::wire::chat::reported;
 use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 
@@ -276,20 +277,18 @@ fn provider_message(response: &Value, fallback: &str) -> String {
 /// not a documented end, including one still `queued` or `in_progress`, is
 /// a failed turn.
 pub(crate) fn finish_reason_of(response: &Value) -> (FinishReason, Option<String>) {
-    let reason = response
-        .at("/incomplete_details/reason")
-        .and_then(Value::as_str)
-        .filter(|reason| !reason.is_empty());
+    let reason = IncompleteReason::of(
+        response
+            .at("/incomplete_details/reason")
+            .and_then(Value::as_str),
+    );
     let other = |reason: &str, error: String| (FinishReason::Other(reason.to_owned()), Some(error));
     match response.str("status") {
         None | Some("completed") => (FinishReason::Stop, None),
         Some("incomplete") => match reason {
-            Some("max_output_tokens") => (FinishReason::Length, None),
-            Some("content_filter") => (FinishReason::ContentFilter, None),
-            Some(reason) => other(
-                &format!("incomplete: {reason}"),
-                format!("Response incomplete: {reason}"),
-            ),
+            Some(IncompleteReason::MaxOutputTokens) => (FinishReason::Length, None),
+            Some(IncompleteReason::ContentFilter) => (FinishReason::ContentFilter, None),
+            Some(reason) => other(reason.as_str(), format!("Response incomplete: {reason}")),
             None => other(
                 "incomplete",
                 "Response incomplete without a provider reason".to_owned(),

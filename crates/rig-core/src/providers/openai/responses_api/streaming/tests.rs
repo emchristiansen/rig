@@ -1175,7 +1175,7 @@ fn every_documented_status_maps_explicitly() {
     let incomplete =
         |reason: &str| json!({"status": "incomplete", "incomplete_details": {"reason": reason}});
     let failed = |status: &str| json!({"status": status, "error": {"code": "server_error", "message": "boom"}});
-    let cases: [(serde_json::Value, Option<FinishReason>, bool); 11] = [
+    let cases: [(serde_json::Value, Option<FinishReason>, bool); 14] = [
         (
             json!({"status": "completed"}),
             Some(FinishReason::Stop),
@@ -1193,7 +1193,22 @@ fn every_documented_status_maps_explicitly() {
         ),
         (
             incomplete("max_tool_calls"),
-            Some(FinishReason::Other("incomplete: max_tool_calls".into())),
+            Some(FinishReason::Other("max_tool_calls".into())),
+            true,
+        ),
+        (
+            incomplete("max_messages"),
+            Some(FinishReason::Other("max_messages".into())),
+            true,
+        ),
+        (
+            incomplete("steered"),
+            Some(FinishReason::Other("steered".into())),
+            true,
+        ),
+        (
+            incomplete("interrupted"),
+            Some(FinishReason::Other("interrupted".into())),
             true,
         ),
         (

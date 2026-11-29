@@ -25,7 +25,7 @@ use serde_json::Value;
 use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
 use crate::message::Api;
 use crate::providers::openai::extension::{
-    AccessPrograms, Envelope, ItemPhase, PromptCacheOptions,
+    AccessPrograms, Envelope, IncompleteReason, ItemPhase, PromptCacheOptions,
 };
 
 /// ChatGPT's provider extension.
@@ -125,8 +125,9 @@ pub struct ChatGptExtras {
     pub reasoning_context: Option<String>,
     /// `/prompt_cache_retention`: the backend keeps prompts for `24h`.
     pub prompt_cache_retention: Option<String>,
-    /// `/incomplete_details/reason`, such as `max_output_tokens`.
-    pub incomplete_reason: Option<String>,
+    /// `/incomplete_details/reason`, typed, such as
+    /// [`IncompleteReason::MaxOutputTokens`].
+    pub incomplete_reason: Option<IncompleteReason>,
     /// The `phase` of each `message` item in `/output`, which the reply's
     /// `raw` rebuilds from the items the stream finished; `None` when the
     /// output holds no message.
