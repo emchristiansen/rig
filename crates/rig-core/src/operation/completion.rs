@@ -283,7 +283,7 @@ pub struct Finish {
     /// The provider's report that the turn failed, such as a refusal's
     /// explanation. The turn is then never replayed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub error: Option<crate::completion::ResponseError>,
 }
 
 /// What a provider item becomes when it opens.
@@ -1127,7 +1127,9 @@ impl ReplyFold {
         if end.is_none() {
             match failure {
                 Some(error) => {
-                    response.error.get_or_insert_with(|| error.to_string());
+                    response
+                        .error
+                        .get_or_insert_with(|| error.to_string().into());
                 }
                 None => {
                     response.aborted = Some(
@@ -1223,11 +1225,11 @@ impl ReplyFold {
                 return None;
             }
             match &reason {
-                None => Some("the provider ended the reply without a finish reason".to_owned()),
+                None => Some("the provider ended the reply without a finish reason".into()),
                 Some(FinishReason::Length) => None,
-                Some(_) if !self.unfinished.is_empty() => Some(
-                    "the provider ended the reply with a tool call it never finished".to_owned(),
-                ),
+                Some(_) if !self.unfinished.is_empty() => {
+                    Some("the provider ended the reply with a tool call it never finished".into())
+                }
                 Some(_) => None,
             }
         });

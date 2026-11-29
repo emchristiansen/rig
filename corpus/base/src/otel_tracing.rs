@@ -508,7 +508,7 @@ fn end_model_call(
             match &response.error {
                 Some(error) => {
                     span.set_attribute(KeyValue::new("error.type", "provider_refusal"));
-                    span.set_status(Status::error(error.clone()));
+                    span.set_status(Status::error(error.to_string()));
                 }
                 None => span.set_status(Status::Ok),
             }

@@ -591,7 +591,7 @@ impl MessagesDecoder {
             reason,
             response_id: self.message_id.clone(),
             model: self.response_model.clone(),
-            error,
+            error: error.map(Into::into),
         }))
     }
 

@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::completion::{FinishReason, Usage};
+use crate::completion::{FinishReason, ResponseError, Usage};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
 use crate::json_utils::remove_preserving_order;
@@ -259,16 +259,19 @@ fn stating(mut item: Value, kind: Kind, text: &str) -> Value {
     item
 }
 
-/// The provider's own words for a failed or cancelled response.
-fn provider_message(response: &Value, fallback: &str) -> String {
-    let parts: Vec<&str> = ["/error/code", "/error/message"]
-        .iter()
-        .filter_map(|pointer| response.at(pointer).and_then(Value::as_str))
-        .collect();
-    if parts.is_empty() {
-        fallback.to_owned()
-    } else {
-        parts.join(": ")
+/// The provider's own report of a failed or cancelled response: its
+/// `error.code`, and its `error.message`, else `fallback`.
+fn provider_message(response: &Value, fallback: &str) -> ResponseError {
+    let text = |pointer: &str| {
+        response
+            .at(pointer)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+    };
+    let message = text("/error/message").unwrap_or(fallback);
+    match text("/error/code") {
+        Some(code) => ResponseError::coded(code, message),
+        None => ResponseError::new(message),
     }
 }
 
@@ -276,13 +279,14 @@ fn provider_message(response: &Value, fallback: &str) -> String {
 /// without a status ended with a stop. A status that is
 /// not a documented end, including one still `queued` or `in_progress`, is
 /// a failed turn.
-pub(crate) fn finish_reason_of(response: &Value) -> (FinishReason, Option<String>) {
+pub(crate) fn finish_reason_of(response: &Value) -> (FinishReason, Option<ResponseError>) {
     let reason = IncompleteReason::of(
         response
             .at("/incomplete_details/reason")
             .and_then(Value::as_str),
     );
-    let other = |reason: &str, error: String| (FinishReason::Other(reason.to_owned()), Some(error));
+    let other =
+        |reason: &str, error: String| (FinishReason::Other(reason.to_owned()), Some(error.into()));
     match response.str("status") {
         None | Some("completed") => (FinishReason::Stop, None),
         Some("incomplete") => match reason {
@@ -294,9 +298,9 @@ pub(crate) fn finish_reason_of(response: &Value) -> (FinishReason, Option<String
                 "Response incomplete without a provider reason".to_owned(),
             ),
         },
-        Some(status @ ("failed" | "cancelled")) => other(
-            status,
-            provider_message(response, &format!("Response {status}")),
+        Some(status @ ("failed" | "cancelled")) => (
+            FinishReason::Other(status.to_owned()),
+            Some(provider_message(response, &format!("Response {status}"))),
         ),
         Some(status @ ("queued" | "in_progress")) => {
             other(status, format!("Response ended while {status}"))

@@ -366,7 +366,7 @@ mod unknown_finish_reasons {
         };
         assert!(accepted(FinishReason::ContentFilter).stop().is_failure());
         let mut reported = accepted(FinishReason::Other("weird".to_owned()));
-        reported.error = Some("refused".to_owned());
+        reported.error = Some("refused".into());
         assert_eq!(reported.stop(), StopReason::Error("refused".to_owned()));
         assert_eq!(
             accepted(FinishReason::Other("weird".to_owned())).stop(),

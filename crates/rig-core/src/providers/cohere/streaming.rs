@@ -366,7 +366,7 @@ impl ChatDecoder {
             reason: reason.map(finish_of),
             response_id: self.message_id.clone(),
             model: None,
-            error,
+            error: error.map(Into::into),
         }))
     }
 

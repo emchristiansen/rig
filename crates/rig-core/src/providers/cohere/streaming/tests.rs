@@ -342,14 +342,17 @@ fn finish_reasons_map_to_rig_endings() {
     }
     let failed = folded(&whole(json!({"content": []}), "ERROR")).expect("the reply decodes");
     assert_eq!(
-        failed.error.as_deref(),
+        failed.error.map(|error| error.to_string()).as_deref(),
         Some("Cohere ended the reply with an error")
     );
     let stated = folded(&[
         json!({"type": "message-end", "delta": {"finish_reason": "ERROR", "error": "overloaded"}}),
     ])
     .expect("the stream folds");
-    assert_eq!(stated.error.as_deref(), Some("overloaded"));
+    assert_eq!(
+        stated.error.map(|error| error.to_string()).as_deref(),
+        Some("overloaded")
+    );
     assert_eq!(stated.raw.at("/error"), Some(&json!("overloaded")));
 }
 
@@ -527,7 +530,7 @@ fn a_reply_without_content_answers_nothing() {
     );
     let (unstated, failure) = empty(None);
     assert_eq!(
-        unstated.error.as_deref(),
+        unstated.error.map(|error| error.to_string()).as_deref(),
         Some("the provider ended the reply without a finish reason")
     );
     assert!(failure.is_some(), "a reply with no finish reason fails");

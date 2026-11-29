@@ -320,7 +320,7 @@ pub struct CompletionResponse {
     /// explanation. The turn's message then ends in [`StopReason::Error`]
     /// and is never replayed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub error: Option<crate::completion::ResponseError>,
     /// Why the reply stopped before the provider ended it, when the caller
     /// stopped reading: the turn's message then ends in
     /// [`StopReason::Aborted`] and is replayed as its text alone.
@@ -496,7 +496,7 @@ impl CompletionResponse {
     /// is [`StopReason::Aborted`].
     pub fn stop(&self) -> StopReason {
         if let Some(error) = &self.error {
-            return StopReason::Error(error.clone());
+            return StopReason::Error(error.to_string());
         }
         if let Some(reason) = &self.aborted {
             return StopReason::Aborted(reason.clone());
@@ -618,7 +618,7 @@ struct CompletionResponseRepr {
     usage: Usage,
     origin: Origin,
     #[serde(default)]
-    error: Option<String>,
+    error: Option<crate::completion::ResponseError>,
     #[serde(default)]
     aborted: Option<String>,
     #[serde(default)]

@@ -418,7 +418,7 @@ impl InteractionsDecoder {
             reason,
             response_id: field("id"),
             model,
-            error,
+            error: error.map(Into::into),
         };
         Ok(out.end(finish))
     }
