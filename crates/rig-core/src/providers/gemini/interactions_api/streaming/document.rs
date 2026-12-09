@@ -31,7 +31,7 @@ use serde_json::{Map, Value, json};
 use super::{InteractionsEvent, SseEvent};
 use crate::json_utils::Lenient;
 use crate::operation::completion::merge;
-use crate::wire::document::{Reassemble, slot};
+use crate::wire::document::{Reassemble, list};
 
 /// The interaction resource a stream of Interactions events adds up to.
 ///
@@ -70,17 +70,9 @@ impl Interaction {
     /// The step at `index`, opened as the kind `delta` implies when no
     /// `step.start` stated it.
     fn step(&mut self, index: usize, delta: &str) -> &mut Value {
-        self.steps.entry(index).or_insert_with(|| {
-            let kind = match delta {
-                "text" | "text_annotation_delta" | "image" | "audio" | "document" | "video" => {
-                    "model_output"
-                }
-                "thought_summary" | "thought_signature" => "thought",
-                "arguments_delta" => "function_call",
-                other => other,
-            };
-            json!({ "type": kind })
-        })
+        self.steps
+            .entry(index)
+            .or_insert_with(|| json!({ "type": super::step_kind(delta) }))
     }
 
     /// Apply one delta to the step at `index`.
@@ -123,11 +115,7 @@ impl Interaction {
             }
             ("function_call", "arguments_delta") => {
                 let arguments = self.arguments.entry(index).or_default();
-                match delta.get("arguments") {
-                    Some(Value::String(fragment)) => arguments.push_str(fragment),
-                    Some(Value::Null) | None => {}
-                    Some(other) => arguments.push_str(&other.to_string()),
-                }
+                arguments.push_str(&super::arguments_fragment(delta));
             }
             // A delta that restates its step replaces the fields it names;
             // any other merges.
@@ -154,12 +142,6 @@ impl Interaction {
             step.insert("arguments".to_owned(), arguments);
         }
     }
-}
-
-/// The list at `key` of `step`, made empty when it is absent or not a
-/// list. `None` when `step` is not an object.
-fn list<'a>(step: &'a mut Value, key: &str) -> Option<&'a mut Vec<Value>> {
-    slot(step.as_object_mut()?, key, Value::Array).as_array_mut()
 }
 
 impl crate::wire::document::Serves<crate::operation::Completion> for Interaction {}

@@ -212,10 +212,10 @@ impl From<CodexRequestError> for rig_http::http_client::Error {
     fn from(error: CodexRequestError) -> Self {
         use rig_http::http_client::Error;
         match error {
-            CodexRequestError::NotACodexWire(error) => Error::instance(error),
-            CodexRequestError::MissingCallerIdentity(error) => Error::instance(error),
-            CodexRequestError::Compression(error) => Error::instance(error),
-            other => Error::instance(other),
+            CodexRequestError::NotACodexWire(error) => Error::permanent(error),
+            CodexRequestError::MissingCallerIdentity(error) => Error::permanent(error),
+            CodexRequestError::Compression(error) => Error::permanent(error),
+            other => Error::permanent(other),
         }
     }
 }
@@ -681,7 +681,7 @@ impl Wire for CodexResponses {
     type Payload = Encoded;
     type Frame = WireFrame;
     type Event = <Responses as Wire>::Event;
-    type Decoder<'id> = <Responses as Wire>::Decoder<'id>;
+    type Decoder = <Responses as Wire>::Decoder;
     type Reassembler = <Responses as Wire>::Reassembler;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -702,7 +702,7 @@ impl Wire for CodexResponses {
         Ok(encoded)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         self.wire.decoder()
     }
 

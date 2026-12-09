@@ -265,8 +265,19 @@ pub(crate) fn with_provider_options(
     mut request: CompletionRequest,
     section: Value,
 ) -> CompletionRequest {
+    let pointers = section
+        .as_object()
+        .expect("a provider option section")
+        .iter()
+        .map(|(key, value)| {
+            (
+                format!("/{}", key.replace('~', "~0").replace('/', "~1")),
+                value.clone(),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
     request.provider_options =
-        serde_json::from_value(json!({ "chatgpt": { "openai.responses": section } }))
+        serde_json::from_value(json!({ "chatgpt": { "openai.responses": pointers } }))
             .expect("provider options deserialize");
     request
 }

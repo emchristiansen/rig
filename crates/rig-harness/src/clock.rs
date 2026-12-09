@@ -18,7 +18,9 @@
 //! assert!(app.world().entity(alarm).contains::<Due>());
 //! ```
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+
+use web_time::SystemTime;
 
 use bevy_app::prelude::*;
 use bevy_ecs::lifecycle::HookContext;
@@ -32,7 +34,9 @@ use bevy_reflect::prelude::*;
 pub struct WakeAt(pub SystemTime);
 
 impl WakeAt {
-    /// A wake `after` from now.
+    /// A wake `after` from now. On an entity of the plugin's it is a wait
+    /// that can be put off or called off, such as a debounce: inserting a
+    /// new one puts it off, and despawning the entity calls it off.
     pub fn after(after: Duration) -> Self {
         Self(SystemTime::now() + after)
     }

@@ -8,11 +8,10 @@
 //! `RIG_CASSETTE_SNAPSHOTS=check` and fails when a request differs from its
 //! snapshot. Both replay with `RIG_CASSETTE_MATCHING=shape`, so a request
 //! that keeps its recording's coarse shape is served and its difference
-//! lands in the snapshot. `--test TARGET` limits either to those targets,
+//! lands in the snapshot. `--test SUITE` limits either to those suites,
 //! and a rewrite then deletes nothing first.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const CASSETTES: &str = "crates/rig-cassette/fixtures/cassettes";
 const SUFFIX: &str = ".requests.json";
@@ -32,7 +31,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             "--check" => options.check = true,
             "--test" => options
                 .targets
-                .push(args.next().cloned().ok_or("--test needs a target")?),
+                .push(args.next().cloned().ok_or("--test needs a suite")?),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -63,25 +62,7 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
             std::fs::remove_file(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         }
     }
-    let mut command = Command::new("cargo");
-    command.args([
-        "nextest",
-        "run",
-        "--locked",
-        "-p",
-        "rig-cassette",
-        "--features",
-        "http,agent,bedrock",
-        "--retries",
-        "0",
-        "--no-fail-fast",
-    ]);
-    for target in &options.targets {
-        command.args(["--test", target]);
-    }
-    let status = command
-        .current_dir(root)
-        .env("RIG_PROVIDER_TEST_MODE", "replay")
+    let status = super::replay(root, &options.targets)
         .env("RIG_CASSETTE_SNAPSHOTS", mode)
         .env("RIG_CASSETTE_MATCHING", "shape")
         .env_remove("RIG_REGENERATE_GOLDEN")

@@ -17,7 +17,7 @@ use rig_core::providers::chatgpt;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_live::chatgpt as realtime;
 use rig_live::support::{CallerIdentity, CodexIdentity, RequestHeaders};
-use rig_webrtc::{LivePeer, PeerEvent};
+use rig_live_webrtc::{LivePeer, PeerEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;

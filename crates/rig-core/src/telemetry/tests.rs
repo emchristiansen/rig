@@ -179,7 +179,7 @@ fn near_miss_completion_parent_warns_once_per_callsite() {
     // touches.
     reset_near_miss_warnings();
     tracing::subscriber::with_default(capture.subscriber(), || {
-        // The `warn!` callsite lives in `warn_once_on_completion_parent_verdict`
+        // The `warn!` callsite lives in `warn_once_on_missing_fields`
         // and is shared with every other near-miss test, so its interest may
         // already be cached as `never` from a run under a different
         // subscriber. Same hazard `test_utils::scoped_tracing_subscriber_guard`
@@ -275,16 +275,17 @@ fn adopted_completion_parents_report_the_standard_operation_and_stream_flag() {
 #[test]
 fn user_parts_keep_a_document_text_apart_from_media_sources() {
     use crate::message::{
-        Audio, AudioMediaType, Document, DocumentMediaType, ImageMediaType, Video, VideoMediaType,
+        Audio, AudioMediaType, DocumentContent, DocumentMediaType, ImageMediaType, Video,
+        VideoMediaType,
     };
 
     let parts = user_parts(&[
-        UserContent::Document(Document {
+        UserContent::Document(DocumentContent {
             data: DocumentData::Text("notes".to_owned()),
             media_type: Some(DocumentMediaType::TXT),
             ..Default::default()
         }),
-        UserContent::Document(Document {
+        UserContent::Document(DocumentContent {
             data: DocumentSourceKind::Base64("JVBERi0=".to_owned()).into(),
             media_type: Some(DocumentMediaType::PDF),
             ..Default::default()
@@ -318,5 +319,34 @@ fn user_parts_keep_a_document_text_apart_from_media_sources() {
             {"type": "blob", "mime_type": "audio/mp3", "modality": "audio", "content": "AQID"},
             {"type": "file", "mime_type": "video/mp4", "modality": "video", "file_id": "file-1"},
         ]))
+    );
+}
+
+/// Every canonical completion span declares `gen_ai.tool.definitions`, so
+/// the tools record on a span the builder made, not only on an agent's.
+#[test]
+fn tool_definitions_record_on_a_span_the_builder_made() {
+    let request = crate::completion::CompletionRequest {
+        tools: vec![std::sync::Arc::new(crate::completion::ToolDefinition::new(
+            crate::message::ToolName::new("lookup").expect("a tool name"),
+            "looks things up",
+            json!({ "type": "object" }),
+        ))],
+        ..crate::completion::CompletionRequest::new("q")
+    };
+    let capture = TraceCapture::default();
+    let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
+    tracing::subscriber::with_default(capture.subscriber(), || {
+        let span = SpanBuilder::new("prov", "model", GenAiOperation::Chat).build();
+        record_tool_definitions(&span, &request, true);
+    });
+    let recorded = capture
+        .last_span()
+        .and_then(|span| span.text("gen_ai.tool.definitions"));
+    assert!(
+        recorded
+            .as_deref()
+            .is_some_and(|text| text.contains("lookup")),
+        "{recorded:?}"
     );
 }

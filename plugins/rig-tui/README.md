@@ -2,20 +2,37 @@
 
 The terminal view of the [rig coding agent](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-harness), and the
 front of a run on an interactive terminal. `TuiPlugin` is `TuiViewPlugin`
-(terminal, keys, frame) plus `DefaultScreenPlugin` (transcript, status line,
-input), and the default screen is built from the same public widgets a plugin
-places in panels of its own.
+(terminal, keys, frame) plus `DefaultScreenPlugin` (transcript, input), and
+the default screen is built from the same public widgets a plugin places in
+panels of its own. `status::StatusLinePlugin` draws the status line under the
+input, leaving out the parts `[status] hide` in `settings.toml` names. A
+plugin declares the parts it draws with `app.add_status_part(&item, "Label")`
+(`AppStatusPartsExt`), so `/plugins` lists them to show and hide. The keys
+listed over an empty input are a plugin of their own, `hints::KeyHintsPlugin`,
+so a user can turn them off. `sticky::StickyPromptPlugin` pins the most recent
+user message scrolled above the top of a transcript pane over its top row, and
+hides it while that message is visible. An app or test that adds the view
+itself adds `TuiPlugins`, the view with such parts.
 
-The view tells the terminal when a turn of an agent nothing spawned runs, as a
-shell does a command: OSC 133 marks (`C` as it starts, `D;0` or `D;1` as it
-ends, then `A` and `B`), a state report (`133;S;activity=busy` or `reading`)
-for a multiplexer such as fux, and the title (`rig · working`, `rig · idle`).
-When the shell's marks carry a nonce, `mark_nonce_env` under `[tui]` in
+`TerminalTitlePlugin` (`rig_tui::title`, on by default) tells the terminal when
+a turn of an agent nothing spawned runs, as a shell does a command: OSC 133 marks (`C` as it starts, `D;1` as it fails or
+`D;0` as it answers or stops, then `A` and `B`), a state report
+(`133;S;activity=busy` or `reading`) for a multiplexer such as fux, and the
+title (`rig · working`, `rig · idle`, `rig · error` only after a failed turn).
+When the shell's marks carry a nonce, `mark_nonce_env` under `[title]` in
 `settings.toml` names the variable holding it (for fux, `FUX_MARK_NONCE`).
+Off, rig writes neither. `TuiPlugins` is `TuiPlugin` with it, for an app that
+lists its own plugins.
+
+A mouse drag copies text. Click twice for a word, path or URL, three times
+for a logical line, or four times for a nonblank transcript block. Drag after
+the last press to extend the selection by that unit. Transcript selections join
+soft wraps; a popup uses only its own painted rows. A single click clears
+the selection without copying.
 
 Plugins add panels, transcript looks, status line items, key bindings and
-completion without touching the view. The plugin guide shows each
-([PLUGINS.md](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-harness/PLUGINS.md#the-transcript-notes-looks-and-scrolling)),
+completion without touching the view. The plugin guide points at an example of each
+([PLUGINS.md](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-harness/PLUGINS.md#the-terminal-view)),
 and the crate docs list every type. Transcript looks are systems in
 `TranscriptRender`, ordered in `RenderSystems::Render`, `Decorate`, and `Edit`.
 They select owned inputs from `RenderBatch` and write lines and named

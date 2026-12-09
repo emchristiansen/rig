@@ -16,8 +16,11 @@ use crate::handlers::Handlers;
 use rig_core::serve::adapters::{ModelAdapter, RetrieveAdapter};
 use rig_core::serve::{ErasedHandler, Recorder};
 use rig_core::{
-    completion::{Document, ModelRef, ProviderToolDefinition},
-    effect::{HandlerKey, Key, family},
+    completion::{
+        Document, IntoOpt, MapOptionKey, ModelRef, OptionKey, ProviderOptions,
+        ProviderToolDefinition,
+    },
+    effect::{HandlerKey, Key, RetrieveQuery},
     vector_store::{VectorSearchRequest, VectorStoreIndex, request::DynamicSearchFilter},
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
@@ -43,7 +46,7 @@ use super::{
 struct DynamicContext {
     samples: usize,
     /// The index's key, minted at build once the agent's owner is known.
-    key: Arc<OnceLock<Key<family::Retrieve>>>,
+    key: Arc<OnceLock<Key<RetrieveQuery>>>,
 }
 
 impl AgentHook for DynamicContext {
@@ -52,14 +55,7 @@ impl AgentHook for DynamicContext {
         ctx: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
-        let query = event.prompt.rag_text().or_else(|| {
-            event
-                .history
-                .iter()
-                .rev()
-                .find_map(|message| message.rag_text())
-        });
-        let Some(query) = query else {
+        let Some(query) = super::completion::retrieval_query(event.prompt, event.history) else {
             return CompletionCallAction::continue_run();
         };
         let Some(key) = self.key.get() else {
@@ -123,9 +119,8 @@ pub struct AgentBuilder {
     /// Handlers to register at build, by key suffix.
     pending: Vec<(String, ErasedHandler)>,
     /// The dynamic-context hooks' key slots, by key suffix.
-    dynamic_contexts: Vec<(String, Arc<OnceLock<Key<family::Retrieve>>>)>,
+    dynamic_contexts: Vec<(String, Arc<OnceLock<Key<RetrieveQuery>>>)>,
     recorder: Option<Arc<dyn Recorder + Send + Sync>>,
-    retrieval_indexes: usize,
     /// The labels `model_route` registered, in order.
     routes: Vec<String>,
 }
@@ -175,21 +170,12 @@ impl AgentBuilder {
 
     /// Retrieve `samples` documents from `index` for every prompt and add
     /// them as context. The index is registered in the agent's table.
-    pub fn dynamic_context<I, F>(mut self, samples: usize, index: I) -> Self
+    pub fn dynamic_context<I, F>(self, samples: usize, index: I) -> Self
     where
         I: VectorStoreIndex<Filter = F> + 'static,
         F: DynamicSearchFilter + WasmCompatSend + WasmCompatSync + 'static,
     {
-        let n = self.retrieval_indexes;
-        self.retrieval_indexes += 1;
-        let suffix = format!("retrieve:context#{n}");
-        let key = Arc::new(OnceLock::new());
-        self.pending.push((
-            suffix.clone(),
-            ErasedHandler::new(RetrieveAdapter::new(index)),
-        ));
-        self.dynamic_contexts.push((suffix, key.clone()));
-        self.add_hook(DynamicContext { samples, key })
+        self.dynamic_context_handler(samples, RetrieveAdapter::new(index))
     }
 
     /// Retrieve `samples` documents through a retrieval-family handler registered
@@ -199,9 +185,7 @@ impl AgentBuilder {
         samples: usize,
         handler: impl rig_core::serve::Serve + 'static,
     ) -> Self {
-        let n = self.retrieval_indexes;
-        self.retrieval_indexes += 1;
-        let suffix = format!("retrieve:context#{n}");
+        let suffix = format!("retrieve:context#{}", self.dynamic_contexts.len());
         let key = Arc::new(OnceLock::new());
         self.pending
             .push((suffix.clone(), ErasedHandler::new(handler)));
@@ -290,31 +274,46 @@ impl AgentBuilder {
     /// Set the typed per-provider options every request of this agent
     /// carries. A run's
     /// [`AgentRunner::provider_options`](crate::agent::AgentRunner::provider_options)
-    /// replaces the entry of each provider it names.
+    /// replaces each value it sets and keeps the others.
     ///
-    /// Calls apply in order: this replaces every entry, so an entry set by
-    /// an earlier [`Self::provider_option`] is lost, and a later
-    /// [`Self::provider_option`] replaces its provider's entry on top.
-    pub fn provider_options(mut self, options: rig_core::completion::ProviderOptions) -> Self {
+    /// Calls apply in order: this replaces every entry, so a value set by
+    /// an earlier [`Self::opt`] is lost, and a later [`Self::opt`] sets its
+    /// value on top.
+    pub fn provider_options(mut self, options: ProviderOptions) -> Self {
         self.config.spec_mut().provider_options = options;
         self
     }
 
-    /// Store `options` as the entry of their provider
-    /// ([`ExtensionOptions::Ext`](rig_core::completion::ExtensionOptions::Ext))
-    /// in the provider options every request of this agent carries,
-    /// replacing that provider's entry and keeping every other
-    /// ([`ProviderOptions::set`](rig_core::completion::ProviderOptions::set)).
-    /// Options that do not serialize fail each request's encode. A
-    /// third-party provider reusing a built-in options type needs
-    /// [`ProviderOptions::with::<P>`](rig_core::completion::ProviderOptions::with)
-    /// and [`Self::provider_options`]: this stores under the built-in key.
-    pub fn provider_option<O: rig_core::completion::ExtensionOptions>(
+    /// Set the typed provider option `key` to `value` on every request of
+    /// this agent ([`ProviderOptions::set`]). A value that does not
+    /// serialize fails each request's encode.
+    pub fn opt<K: OptionKey>(mut self, key: K, value: impl IntoOpt<K::Value>) -> Self {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).set(key, value);
+        self
+    }
+
+    /// Append `item` to the typed list option `key` on every request of
+    /// this agent ([`ProviderOptions::push`]).
+    pub fn push_opt<K, T>(mut self, key: K, item: impl IntoOpt<T>) -> Self
+    where
+        K: OptionKey<Value = Vec<T>>,
+    {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).push(key, item);
+        self
+    }
+
+    /// Set entry `name` of the typed map option `key` on every request of
+    /// this agent ([`ProviderOptions::insert`]).
+    pub fn insert_opt<M: MapOptionKey>(
         mut self,
-        options: O,
+        key: M,
+        name: impl IntoOpt<M::Key>,
+        value: impl IntoOpt<M::Value>,
     ) -> Self {
-        self.config.spec_mut().provider_options =
-            std::mem::take(&mut self.config.spec_mut().provider_options).set(options);
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).insert(key, name, value);
         self
     }
 
@@ -365,17 +364,13 @@ impl AgentBuilder {
     /// Register another model the run can select by label
     /// (`ModelSelectionAction::select(label)`, `using_model(label)`).
     pub fn model_route(
-        mut self,
+        self,
         label: impl Into<ModelRef>,
         model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>,
     ) -> Self {
         let label = label.into();
-        let model = model.into();
-        let suffix = rig_core::effect::model_key(label.as_str()).to_string();
-        self.routes.push(label.as_str().to_owned());
-        self.pending
-            .push((suffix, ErasedHandler::new(ModelAdapter::new(label, model))));
-        self
+        let adapter = ModelAdapter::new(label.clone(), model);
+        self.model_route_handler(label, adapter)
     }
 
     /// Register a completion-family handler under the route key for `label`.
@@ -435,7 +430,7 @@ impl AgentBuilder {
         + rig_core::wasm_compat::WasmCompatSync
         + 'static,
     ) -> Self {
-        self.config.memory = Some(super::memory::Memory::new(store));
+        self.config.memory = Some(Arc::new(store));
         self
     }
 
@@ -482,7 +477,6 @@ impl AgentBuilder {
             mut pending,
             dynamic_contexts,
             recorder,
-            retrieval_indexes: _,
             routes,
         } = self;
         // Named agents need stable keys across processes for replay.
@@ -578,7 +572,6 @@ impl AgentBuilder {
             pending: Vec::new(),
             dynamic_contexts: Vec::new(),
             recorder: None,
-            retrieval_indexes: 0,
             routes: Vec::new(),
         }
     }
@@ -620,18 +613,6 @@ impl AgentBuilder {
         F: DynamicSearchFilter + WasmCompatSend + WasmCompatSync + 'static,
     {
         self.map_tools(|tools| tools.retrieved_tools(sample, index, toolset))
-    }
-
-    /// Add retrievable tools chosen per request by `handler`, a
-    /// retrieval-family handler such as a replayer answering a recorded
-    /// index; see [`ToolServer::retrieved_tools_handler`].
-    pub fn retrieved_tools_handler(
-        self,
-        sample: usize,
-        handler: impl rig_core::serve::Serve + 'static,
-        toolset: ToolSet,
-    ) -> Self {
-        self.map_tools(|tools| tools.retrieved_tools_handler(sample, handler, toolset))
     }
 }
 

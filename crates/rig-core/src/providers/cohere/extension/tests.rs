@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::completion::{
@@ -8,32 +8,35 @@ use crate::completion::{
 };
 use crate::message::{ToolChoice, ToolName};
 use crate::operation::Completion;
-use crate::providers::cohere::{ChatRoute, CohereChat, CohereConfig};
+use crate::providers::cohere::{CohereConfig, NativeChat};
+use crate::providers::openai::wire::Chat;
 use crate::test_utils::json_body;
+use crate::test_utils::provider_extensions::{extra_of, raw_reply};
 use crate::wire::{Encoded, Mode, Operation, Wire};
 
 const MODEL: &str = "command-a-03-2025";
 
-fn chat(route: ChatRoute) -> CohereChat {
-    CohereConfig::new("key")
-        .with_base_url("http://127.0.0.1:9")
-        .completion(MODEL)
-        .with_route(route)
+fn native_wire() -> NativeChat {
+    CohereConfig::new("key").native_completion(MODEL)
 }
 
-fn every_field() -> CohereOptions {
-    CohereOptions::default()
-        .frequency_penalty(0.25)
-        .presence_penalty(0.5)
-        .citation_mode(CitationMode::Accurate)
-        .safety_mode(SafetyMode::Strict)
-        .priority(3)
-        .top_k(40)
-        .logprobs(true)
+fn compatibility_wire() -> Chat {
+    CohereConfig::new("key").completion(MODEL)
 }
 
-fn with(options: &CohereOptions) -> CompletionRequest {
-    CompletionRequest::new("q").provider_option(options.clone())
+fn every_field() -> ProviderOptions {
+    ProviderOptions::new()
+        .set(FREQUENCY_PENALTY, 0.25)
+        .set(PRESENCE_PENALTY, 0.5)
+        .set(CITATION_MODE, CitationMode::Fast)
+        .set(SAFETY_MODE, SafetyMode::Strict)
+        .set(PRIORITY, 3)
+        .set(TOP_K, 40)
+        .set(LOGPROBS, true)
+}
+
+fn with(options: ProviderOptions) -> CompletionRequest {
+    CompletionRequest::new("q").provider_options(options)
 }
 
 /// The path and body `wire` sends for `request`, prepared as the driver
@@ -52,14 +55,14 @@ fn sent<W: Wire<Op = Completion, Payload = Encoded>>(
     )
 }
 
-fn native(options: &CohereOptions) -> Value {
-    let (path, body) = sent(&chat(ChatRoute::Native), with(options));
+fn native(options: ProviderOptions) -> Value {
+    let (path, body) = sent(&native_wire(), with(options));
     assert_eq!(path, "/v2/chat");
     body
 }
 
-fn compatibility(options: &CohereOptions) -> Value {
-    let (path, body) = sent(&chat(ChatRoute::Compatibility), with(options));
+fn compatibility(options: ProviderOptions) -> Value {
+    let (path, body) = sent(&compatibility_wire(), with(options));
     assert_eq!(path, "/compatibility/v1/chat/completions");
     body
 }
@@ -73,60 +76,23 @@ fn documents() -> Vec<Document> {
 }
 
 #[test]
-fn frequency_penalty_goes_to_both_routes() {
-    let options = CohereOptions::default().frequency_penalty(0.25);
-    assert_eq!(native(&options)["frequency_penalty"], json!(0.25));
-    assert_eq!(compatibility(&options)["frequency_penalty"], json!(0.25));
-}
-
-#[test]
-fn presence_penalty_goes_to_both_routes() {
-    let options = CohereOptions::default().presence_penalty(0.5);
-    assert_eq!(native(&options)["presence_penalty"], json!(0.5));
-    assert_eq!(compatibility(&options)["presence_penalty"], json!(0.5));
-}
-
-#[test]
-fn citation_mode_goes_to_citation_options() {
-    let options = CohereOptions::default().citation_mode(CitationMode::Fast);
-    assert_eq!(
-        native(&options)["citation_options"],
-        json!({"mode": "FAST"})
-    );
-}
-
-#[test]
-fn safety_mode_is_sent() {
-    let options = CohereOptions::default().safety_mode(SafetyMode::Strict);
-    assert_eq!(native(&options)["safety_mode"], json!("STRICT"));
-}
-
-#[test]
-fn priority_is_sent() {
-    let options = CohereOptions::default().priority(3);
-    assert_eq!(native(&options)["priority"], json!(3));
-}
-
-#[test]
-fn top_k_is_sent_as_k() {
-    let options = CohereOptions::default().top_k(40);
-    let body = native(&options);
+fn every_key_lands_on_the_native_api() {
+    let body = native(every_field());
+    assert_eq!(body["frequency_penalty"], json!(0.25));
+    assert_eq!(body["presence_penalty"], json!(0.5));
+    assert_eq!(body["citation_options"], json!({"mode": "FAST"}));
+    assert_eq!(body["safety_mode"], json!("STRICT"));
+    assert_eq!(body["priority"], json!(3));
     assert_eq!(body["k"], json!(40));
     assert!(body.get("top_k").is_none(), "{body}");
-}
-
-#[test]
-fn logprobs_is_sent() {
-    let options = CohereOptions::default().logprobs(true);
-    assert_eq!(native(&options)["logprobs"], json!(true));
+    assert_eq!(body["logprobs"], json!(true));
 }
 
 /// The native section is skipped on a request the Compatibility API takes,
-/// with no error, and read on one `Auto` sends natively for its documents.
+/// with no error.
 #[test]
-fn the_native_section_goes_only_to_the_native_route() {
-    let options = every_field();
-    let body = compatibility(&options);
+fn the_native_section_goes_only_to_the_native_api() {
+    let body = compatibility(every_field());
     for key in [
         "citation_options",
         "safety_mode",
@@ -137,23 +103,18 @@ fn the_native_section_goes_only_to_the_native_route() {
         assert!(body.get(key).is_none(), "{key}: {body}");
     }
     assert_eq!(body["presence_penalty"], json!(0.5));
-
-    let (path, body) = sent(&chat(ChatRoute::Auto), with(&options));
-    assert_eq!(path, "/compatibility/v1/chat/completions");
-    assert!(body.get("k").is_none(), "{body}");
-
-    let mut grounded = with(&options);
-    grounded.documents = documents();
-    let (path, body) = sent(&chat(ChatRoute::Auto), grounded);
-    assert_eq!(path, "/v2/chat");
-    assert_eq!(body["k"], json!(40));
+    assert_eq!(body["frequency_penalty"], json!(0.25));
 }
 
 #[test]
 fn raw_beats_typed() {
-    let mut request = with(&CohereOptions::default().top_k(7).frequency_penalty(0.1));
+    let mut request = with(
+        ProviderOptions::new()
+            .set(TOP_K, 7)
+            .set(FREQUENCY_PENALTY, 0.1),
+    );
     request.additional_params = Some(json!({"k": 3, "frequency_penalty": 0.9}));
-    let (_, body) = sent(&chat(ChatRoute::Native), request);
+    let (_, body) = sent(&native_wire(), request);
     assert_eq!(body["k"], json!(3));
     assert_eq!(body["frequency_penalty"], json!(0.9));
 }
@@ -173,12 +134,10 @@ fn leaves(value: &Value, at: &str, out: &mut BTreeSet<String>) {
 }
 
 /// No field writes a leaf that a mapped option or the request's own fields
-/// write, or a leaf above or below one, on either route.
+/// write, or a leaf above or below one, on either API.
 #[test]
 fn no_field_writes_a_reserved_leaf() {
-    let options = ProviderOptions::new()
-        .with::<CohereExt>(&every_field())
-        .expect("the options serialize");
+    let options = every_field();
     let mut provider = BTreeSet::new();
     for section in options.get::<CohereExt>().expect("an entry").values() {
         leaves(section, "", &mut provider);
@@ -188,7 +147,7 @@ fn no_field_writes_a_reserved_leaf() {
             .get::<CohereExt>()
             .is_some_and(|entry| entry.contains_key(SHARED))
     );
-    for route in [ChatRoute::Native, ChatRoute::Compatibility] {
+    for native_api in [true, false] {
         for reasoning in [Reasoning::Off, Reasoning::Budget { tokens: 2048 }] {
             let mut request = CompletionRequest::new("q")
                 .reasoning(reasoning)
@@ -211,7 +170,11 @@ fn no_field_writes_a_reserved_leaf() {
             ];
             request.tool_choice = Some(ToolChoice::Required);
             request.output_schema = Some(schemars::json_schema!({"type": "object"}));
-            let (_, body) = sent(&chat(route), request);
+            let (_, body) = if native_api {
+                sent(&native_wire(), request)
+            } else {
+                sent(&compatibility_wire(), request)
+            };
             let mut owned = BTreeSet::new();
             leaves(&body, "", &mut owned);
             for leaf in &provider {
@@ -220,7 +183,7 @@ fn no_field_writes_a_reserved_leaf() {
                         !(leaf == reserved
                             || leaf.starts_with(&format!("{reserved}/"))
                             || reserved.starts_with(&format!("{leaf}/"))),
-                        "{route:?}: {leaf} meets {reserved}"
+                        "native {native_api}: {leaf} meets {reserved}"
                     );
                 }
             }
@@ -244,13 +207,18 @@ fn extras_read_the_tool_plan_and_logprobs_of_a_native_reply() {
         },
         "logprobs": [{"token_ids": [1, 2], "text": "Hi", "logprobs": [-0.1, -0.2]}]
     });
-    let extras =
-        CohereExtras::from_reply(&Api::from_static("cohere.chat"), &raw).expect("the reply reads");
-    assert_eq!(extras.id.as_deref(), Some("r-1"));
-    assert_eq!(extras.finish_reason.as_deref(), Some("TOOL_CALL"));
-    assert_eq!(extras.tool_plan.as_deref(), Some("I will look it up."));
+    let reply = raw_reply("cohere.chat", CohereExt::PROVIDER, raw);
+    assert_eq!(extra_of(&reply, reply::ID).as_deref(), Some("r-1"));
     assert_eq!(
-        extras.billed_units,
+        extra_of(&reply, reply::FINISH_REASON).as_deref(),
+        Some("TOOL_CALL")
+    );
+    assert_eq!(
+        extra_of(&reply, reply::TOOL_PLAN).as_deref(),
+        Some("I will look it up.")
+    );
+    assert_eq!(
+        extra_of(&reply, reply::BILLED_UNITS),
         Some(BilledUnits {
             input_tokens: Some(12.0),
             output_tokens: Some(4.0),
@@ -259,20 +227,26 @@ fn extras_read_the_tool_plan_and_logprobs_of_a_native_reply() {
         })
     );
     assert_eq!(
-        extras.tokens,
+        extra_of(&reply, reply::TOKENS),
         Some(Tokens {
             input_tokens: Some(300.0),
             output_tokens: Some(9.0),
         })
     );
-    assert_eq!(extras.cached_tokens, Some(128.0));
+    assert_eq!(extra_of(&reply, reply::CACHED_TOKENS), Some(128.0));
     assert_eq!(
-        extras.logprobs,
+        extra_of(&reply, reply::LOGPROBS),
         Some(vec![Logprob {
             token_ids: vec![1, 2],
             text: Some("Hi".to_owned()),
             logprobs: vec![-0.1, -0.2],
         }])
     );
-    assert!(CohereExtras::from_reply(&Api::from_static("cohere.chat"), &json!({"id": 7})).is_err());
+    let mistyped = raw_reply(
+        "cohere.chat",
+        CohereExt::PROVIDER,
+        json!({"id": 7, "logprobs": []}),
+    );
+    assert!(mistyped.extra(reply::ID).is_err());
+    assert_eq!(extra_of(&mistyped, reply::LOGPROBS), None);
 }

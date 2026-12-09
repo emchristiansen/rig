@@ -5,20 +5,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rig_core::conversation::{Change, ChangeRecord, Conversation, Lineage, MessageId};
+use rig_core::conversation::{Author, Change, ChangeRecord, Conversation, Lineage, MessageId};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::blobs::{PutBlob, put_blob, read_blob, store_change};
-use crate::fork::turn_cut;
-use crate::format::{Header, LogLines, Meta, SESSION, write_change, write_meta};
+use crate::fork::ForkPoint;
+use crate::format::{Header, LogLines, Meta, Out, SESSION, write};
 use crate::session::{
-    Fold, Folded, fold_all, fold_lines, log_lines, read_header, read_logs, repairs, retired,
-    session_of,
+    End, Fold, Folded, ends, fold_lines, log_lines, read_all, retired, session_of,
 };
 use crate::store::now;
 use crate::{LogWriteError, Repair, SavedAgent, Session, SessionError, Stamp, Store};
 use rig_core::now_ms;
+use rig_core::tool::content_hash;
 
 /// One log as the writer keeps it.
 #[derive(Default)]
@@ -39,6 +38,22 @@ pub(crate) struct Log {
     /// Its bytes in the store, so a write is refused once another writer
     /// changed it.
     len: u64,
+}
+
+impl Log {
+    /// A log that goes on after `folded`, `len` bytes in the store.
+    fn continuing(folded: &Folded, len: u64, depth: usize) -> Self {
+        Self {
+            depth,
+            next_seq: folded.next_seq,
+            started: true,
+            state: folded.state.clone(),
+            lineage: folded.header.lineage,
+            changes: folded.conversation.revision(),
+            len,
+            ..Self::default()
+        }
+    }
 }
 
 /// The records of every log, before and after they are written.
@@ -73,26 +88,28 @@ impl Book {
                 parents.get(parent).copied().flatten()
             });
             let known = ancestors.take_while(|parent| parents.contains_key(parent));
-            let kept = Log {
-                depth: known.take(folded.len()).count(),
-                next_seq: log.next_seq,
-                started: true,
-                state: log.state.clone(),
-                lineage: log.header.lineage,
-                changes: log.conversation.revision(),
-                len: log.len,
-                ..Log::default()
-            };
+            let kept = Log::continuing(log, log.len, known.take(folded.len()).count());
             book.logs.insert(log.name.clone(), kept);
             book.next_n = book.next_n.max(log.next_n);
         }
         book
     }
 
-    /// Sets aside the torn line each log of `torn` ends in, given with its
-    /// bytes, as [`set_aside_tail`] does, before that log is next written.
-    pub fn set_aside(&mut self, torn: impl IntoIterator<Item = (String, u64)>) {
-        self.torn.extend(torn);
+    /// Where each log in the store ends, with nothing of it left to write.
+    pub fn written(&self) -> impl Iterator<Item = (String, End)> + '_ {
+        let written = self.logs.iter();
+        let written = written.filter(|(_, log)| log.len > 0 && log.pending.is_empty());
+        written.map(|(name, log)| (name.clone(), (log.lineage, log.next_seq)))
+    }
+
+    /// Sets aside each torn tail of `torn`, as [`set_aside_tail`] does,
+    /// before its log is next written.
+    pub fn set_aside(&mut self, torn: impl IntoIterator<Item = Repair>) {
+        for repair in torn {
+            if let Repair::TornTail { log, cut, .. } = repair {
+                self.torn.insert(log, cut);
+            }
+        }
     }
 
     pub fn start(&mut self) {
@@ -112,46 +129,48 @@ impl Book {
         if !self.logs.contains_key(name) {
             let depth = |parent| self.logs.get(parent).map_or(0, |log: &Log| log.depth + 1);
             let header = Header::new(name, parent);
-            let mut log = Log {
+            let log = Log {
                 depth: parent.map_or(0, depth),
                 lineage: header.lineage,
                 ..Log::default()
             };
             let header = Meta::Header(header);
-            let stamp = Stamp {
-                n: self.next_n,
-                seq: 0,
-                t: now_ms(),
-            };
-            if let Err(failure) = write_meta(&mut log.pending, stamp, &header) {
-                self.failure = Some(failure.to_string());
+            self.logs.insert(name.to_owned(), log);
+            if !self.append(name, now_ms(), None, Out::Meta(&header)) {
+                self.logs.remove(name);
                 return None;
             }
-            log.next_seq += 1;
-            self.next_n += 1;
-            self.logs.insert(name.to_owned(), log);
         }
         self.logs.get_mut(name)
     }
 
     /// Queues `meta` for the log `name`; whether it was queued.
     fn meta(&mut self, name: &str, meta: &Meta) -> bool {
-        if self.opened(name, None).is_none() {
-            return false;
-        }
-        let n = self.next_n;
+        self.opened(name, None).is_some() && self.append(name, now_ms(), None, Out::Meta(meta))
+    }
+
+    /// Queues the next record of the log `name`, made at `t`: `body` by
+    /// `by`. Whether it was queued: a record that is not stops the logging.
+    fn append(&mut self, name: &str, t: u64, by: Option<&Author>, body: Out<'_>) -> bool {
         let Some(log) = self.logs.get_mut(name) else {
+            self.failure = Some("no log".to_owned());
+            return false;
+        };
+        let (Some(next_seq), Some(next_n)) =
+            (log.next_seq.checked_add(1), self.next_n.checked_add(1))
+        else {
+            self.failure = Some("record number overflow".to_owned());
             return false;
         };
         let stamp = Stamp {
-            n,
+            n: self.next_n,
             seq: log.next_seq,
-            t: now_ms(),
+            t,
         };
-        match write_meta(&mut log.pending, stamp, meta) {
+        match write(&mut log.pending, stamp, by, body) {
             Ok(()) => {
-                log.next_seq += 1;
-                self.next_n += 1;
+                log.next_seq = next_seq;
+                self.next_n = next_n;
                 true
             }
             Err(failure) => {
@@ -197,8 +216,7 @@ impl Book {
         }
         let mut queued = Vec::with_capacity(changes.len());
         for recorded in stamp_all(changes) {
-            if let Err(failure) = self.queue(put, name, &recorded) {
-                self.failure = Some(failure);
+            if !self.queue(put, name, &recorded) {
                 break;
             }
             queued.push(recorded);
@@ -212,28 +230,20 @@ impl Book {
         queued
     }
 
-    /// Queues `recorded`, its images stored as blobs, for the log `name`.
-    fn queue(
-        &mut self,
-        put: &mut PutBlob<'_>,
-        name: &str,
-        recorded: &ChangeRecord,
-    ) -> Result<(), String> {
-        let stored = store_change(&recorded.change, put)
-            .map_err(|failure| format!("storing an image failed: {failure}"))?;
-        let change = stored.as_ref().unwrap_or(&recorded.change);
-        let n = self.next_n;
-        let log = self.logs.get_mut(name).ok_or("no log")?;
-        let stamp = Stamp {
-            n,
-            seq: log.next_seq,
-            t: recorded.at.unwrap_or_default(),
-        };
-        write_change(&mut log.pending, stamp, recorded.by.as_ref(), change)
-            .map_err(|failure| failure.to_string())?;
-        log.next_seq += 1;
-        self.next_n += 1;
-        Ok(())
+    /// Queues `recorded`, its images stored as blobs, for the log `name`;
+    /// whether it was queued.
+    fn queue(&mut self, put: &mut PutBlob<'_>, name: &str, recorded: &ChangeRecord) -> bool {
+        match store_change(&recorded.change, put) {
+            Ok(stored) => {
+                let change = Out::Change(stored.as_ref().unwrap_or(&recorded.change));
+                let at = recorded.at.unwrap_or_default();
+                self.append(name, at, recorded.by.as_ref(), change)
+            }
+            Err(failure) => {
+                self.failure = Some(format!("storing an image failed: {failure}"));
+                false
+            }
+        }
     }
 
     /// Queues the saved value `key` of the log `name` when it changed;
@@ -284,62 +294,89 @@ impl Book {
     /// Starts the log `to` in `store` as a copy of the log `from` up to a
     /// turn boundary at or before `through` ([`turn_cut`]), with a header
     /// of its own and a fresh lineage, and goes on after it; the copy as
-    /// read. `from` must be written already. An agent with no log yet gets
-    /// an empty one.
-    pub fn fork(
+    /// read. A fork of an empty source writes its header if not yet stored.
+    fn fork(
         &mut self,
         store: &dyn Store,
         (from, to): (&str, &str),
-        through: Option<MessageId>,
+        point: ForkPoint,
+        state: impl FnOnce(
+            Lineage,
+            Lineage,
+            u64,
+            &Conversation,
+        ) -> Result<BTreeMap<String, Value>, SessionError>,
     ) -> Result<Folded, SessionError> {
-        let refuse = |why: String| SessionError::from(io::Error::other(why));
-        if !self.is_live() {
-            return Err(refuse("the session is not logged".to_owned()));
+        if !self.is_live()
+            || from == to
+            || self.logs.contains_key(to)
+            || log_lines(store, to)?.is_some()
+        {
+            return Err(io::Error::other(format!("cannot start fork log `{to}`")).into());
         }
-        if self.logs.contains_key(to) || log_lines(store, to)?.is_some() {
-            return Err(refuse(format!("there is a log `{to}` already")));
-        }
-        let lines = log_lines(store, from)?.unwrap_or_else(|| LogLines::parse(Vec::new()));
+        let missing = || io::Error::other(format!("no source log `{from}` for fork"));
+        let lines = match log_lines(store, from)? {
+            Some(lines) => lines,
+            None => {
+                let source = match point {
+                    ForkPoint::Through(None) => self.opened(from, None),
+                    ForkPoint::Checkpoint { lineage, seq: 0 } => {
+                        self.logs.get_mut(from).filter(|log| log.lineage == lineage)
+                    }
+                    _ => None,
+                }
+                .ok_or_else(missing)?;
+                // Keep the source's allocated lineage and stamp even when no changes started it.
+                source.started = true;
+                self.flush(store)?;
+                log_lines(store, from)?.ok_or_else(missing)?
+            }
+        };
+        let selected = crate::fork::prefix(from, &lines, point)?;
         let mut bytes = Vec::new();
-        if let Some((_, start, first)) = lines.iter().next() {
-            let (stamp, _) = read_header(from, first)?;
-            let cut = turn_cut(from, &lines, through)?;
+        let header = Header::new(to, None);
+        let lineage = header.lineage;
+        write(
+            &mut bytes,
+            selected.header,
+            None,
+            Out::Meta(&Meta::Header(header)),
+        )
+        .map_err(io::Error::from)?;
+        bytes.extend_from_slice(selected.records);
+        let read = |blob: &str| read_blob(store, blob);
+        let copy = LogLines::parse(bytes);
+        let folded = fold_lines(to, &copy, Fold::WHOLE, &read)?
+            .ok_or_else(|| io::Error::other("empty copy"))?;
+        let values = state(
+            lineage,
+            selected.lineage,
+            selected.seq,
+            &folded.conversation,
+        )?;
+        let mut bytes = copy.prefix(u64::MAX).to_vec();
+        let mut next_n = self.next_n.max(folded.next_n);
+        for (seq, (key, value)) in (folded.next_seq..).zip(values) {
+            let meta = Meta::State {
+                key,
+                value: Some(value),
+            };
             let stamp = Stamp {
+                n: next_n,
+                seq,
                 t: now_ms(),
-                ..stamp
             };
-            let header = Meta::Header(Header::new(to, None));
-            write_meta(&mut bytes, stamp, &header).map_err(io::Error::from)?;
-            let start = usize::try_from(start).unwrap_or(usize::MAX);
-            bytes.extend_from_slice(lines.prefix(cut).get(start..).unwrap_or_default());
-        } else if through.is_some() {
-            return Err(refuse(format!("the log `{from}` holds no message")));
-        }
-        if bytes.is_empty() {
-            let _ = self
-                .opened(to, None)
-                .ok_or_else(|| refuse("logging stopped".to_owned()))?;
-            let folded = Folded {
-                name: to.to_owned(),
-                ..Folded::default()
-            };
-            return Ok(folded);
+            write(&mut bytes, stamp, None, Out::Meta(&meta)).map_err(io::Error::from)?;
+            next_n += 1;
         }
         let copy = LogLines::parse(bytes);
-        let read = |blob: &str| read_blob(store, blob);
         let folded = fold_lines(to, &copy, Fold::WHOLE, &read)?
-            .ok_or_else(|| refuse(format!("the copy of the log `{from}` is empty")))?;
-        refused(to, store.append_log(to, 0, copy.prefix(u64::MAX)))?;
-        let log = Log {
-            next_seq: folded.next_seq,
-            started: true,
-            state: folded.state.clone(),
-            lineage: folded.header.lineage,
-            changes: folded.conversation.revision(),
-            len: copy.len(),
-            ..Log::default()
-        };
-        self.logs.insert(to.to_owned(), log);
+            .ok_or_else(|| io::Error::other("empty copy"))?;
+        refused(to, store.replace_log(to, 0, copy.prefix(u64::MAX)))?;
+        self.next_n = next_n;
+        self.wrote = true;
+        self.logs
+            .insert(to.to_owned(), Log::continuing(&folded, copy.len(), 0));
         Ok(folded)
     }
 
@@ -403,7 +440,7 @@ impl Book {
     }
 }
 
-/// A running session's logs, the harness's appender. Every method takes
+/// A running session's logs, appended to as it runs. Every method takes
 /// `&self`, so clones share them. Nothing is logged before
 /// [`start`](Self::start), nor once a write failed; a default writer has no
 /// store and logs nothing.
@@ -434,27 +471,23 @@ impl Writer {
     ///
     /// As [`Session::read`], or when setting a torn tail aside fails.
     pub fn open(store: Arc<dyn Store>) -> Result<(Self, Session), SessionError> {
-        let mut folded = fold_all(&*store, &read_logs(&*store)?)?;
-        let mut repairs = repairs(&*store, &folded)?;
+        let (mut folded, mut repairs) = read_all(&*store, Fold::WHOLE, None)?;
         for repair in &mut repairs {
-            if let Repair::TornTail {
-                log,
-                kept,
-                cut,
-                set_aside,
-            } = repair
-            {
-                *set_aside = Some(set_aside_tail(&*store, log, *kept, *cut)?);
-            }
+            set_aside_tail(&*store, repair)?;
         }
         let book = Book::after(&folded);
+        let ends = ends(&folded);
         let skipped = retired(&folded);
         folded.retain(|log| !skipped.contains(&log.name));
         let writer = Self(Arc::new(Mutex::new(Inner {
             store: Some(store),
             book,
         })));
-        Ok((writer, session_of(folded, repairs)))
+        let session = Session {
+            ends,
+            ..session_of(folded, repairs)
+        };
+        Ok((writer, session))
     }
 
     /// Starts logging, once the host restored the session: what it did to
@@ -520,10 +553,11 @@ impl Writer {
     /// result, the model owes no answer and nothing after `through` is in the
     /// conversation. What is queued is written first. The copy keeps the
     /// records' stamps, so [`as_of`](crate::as_of) and
-    /// [`undo_summary`](crate::undo_summary) read it as they read `from`,
+    /// [`summarized_in_log`](crate::summarized_in_log) read it as they read `from`,
     /// and has its own header and lineage. Returns the agent of the copy:
     /// its conversation continues the new log, and its saved values are
-    /// those `from` had at the cut.
+    /// those `from` had at the cut. A whole fork of an empty source also
+    /// writes the source's header if not yet stored.
     ///
     /// # Errors
     ///
@@ -535,13 +569,33 @@ impl Writer {
         to: &str,
         through: Option<MessageId>,
     ) -> Result<SavedAgent, SessionError> {
+        self.fork_with_state(from, to, ForkPoint::Through(through), |_, _, _, _| {
+            Ok(BTreeMap::new())
+        })
+    }
+
+    /// Publishes a fork with initial saved values in the same atomic write as its prefix.
+    /// The callback receives the child lineage, source lineage, last included sequence,
+    /// and the copied conversation.
+    pub fn fork_with_state(
+        &self,
+        from: &str,
+        to: &str,
+        point: ForkPoint,
+        state: impl FnOnce(
+            Lineage,
+            Lineage,
+            u64,
+            &Conversation,
+        ) -> Result<BTreeMap<String, Value>, SessionError>,
+    ) -> Result<SavedAgent, SessionError> {
         let mut inner = self.inner();
         let Inner { store, book } = &mut *inner;
         let Some(store) = store else {
             return Err(io::Error::other("the session is not stored").into());
         };
         book.flush(&**store)?;
-        let folded = book.fork(&**store, (from, to), through)?;
+        let folded = book.fork(&**store, (from, to), point, state)?;
         Ok(SavedAgent {
             id: folded.name,
             started_ms: folded.started_ms,
@@ -577,26 +631,33 @@ impl Writer {
     }
 }
 
-/// Copies the last `cut` bytes of the log `log`, `kept + cut` bytes long,
-/// to the file `recovered/<log>-<sha256 of them>.part`, then replaces the
-/// log with the bytes before them. Returns the name of the file the tail
-/// went to. A crash between the two leaves the tail in the log, set aside
+/// Sets aside the torn tail `repair` reports, if it is one, noting in it
+/// the file the tail went to: copies the last `cut` bytes of the log `log`,
+/// `kept + cut` bytes long, to the file `recovered/<log>-<sha256 of
+/// them>.part` (or `recovered/long/<log>/<sha256>.part` when the combined
+/// file name exceeds 255 bytes), then replaces the log with the bytes before
+/// them. A crash between the two leaves the tail in the log, set aside
 /// again by the next open.
 ///
 /// # Errors
 ///
 /// [`SessionError::Changed`], writing nothing, when the log is not
 /// `kept + cut` bytes long; or when the store fails.
-pub(crate) fn set_aside_tail(
-    store: &dyn Store,
-    log: &str,
-    kept: u64,
-    cut: u64,
-) -> Result<String, SessionError> {
-    now(set_aside_tail_async(store, log, kept, cut))
+pub(crate) fn set_aside_tail(store: &dyn Store, repair: &mut Repair) -> Result<(), SessionError> {
+    if let Repair::TornTail {
+        log,
+        kept,
+        cut,
+        set_aside,
+    } = repair
+    {
+        *set_aside = Some(now(set_aside_tail_async(store, log, *kept, *cut))?);
+    }
+    Ok(())
 }
 
-/// [`set_aside_tail`] in an [`AsyncStore`](crate::AsyncStore).
+/// [`set_aside_tail`] of the last `cut` bytes of the log `log` in an
+/// [`AsyncStore`](crate::AsyncStore); the file they went to.
 async fn set_aside_tail_async<S: crate::AsyncStore + ?Sized>(
     store: &S,
     log: &str,
@@ -611,7 +672,13 @@ async fn set_aside_tail_async<S: crate::AsyncStore + ?Sized>(
         let log = log.to_owned();
         return Err(SessionError::Changed { log });
     };
-    let name = format!("recovered/{log}-{:x}.part", Sha256::digest(tail));
+    let hash = content_hash(tail).0;
+    let leaf = format!("{log}-{hash}.part");
+    let name = if leaf.len() <= 255 {
+        format!("recovered/{leaf}")
+    } else {
+        format!("recovered/long/{log}/{hash}.part")
+    };
     store.write_file_async(&name, tail).await?;
     let replaced = store.replace_log_async(log, kept + cut, prefix).await;
     refused(log, replaced)?;

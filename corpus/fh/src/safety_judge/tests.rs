@@ -2,7 +2,7 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::telemetry::usage::{AgentUsage, UsagePlugin};
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
-use rig_core::effect::{EffectKind, HandlerDescriptor, family};
+use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::adapters::ModelAdapter;
@@ -41,8 +41,6 @@ impl ScriptedJudge {
 }
 
 impl Serve for ScriptedJudge {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         let first = self.routes.first().map(|(_, handler)| handler.descriptor());
         first.unwrap_or_else(|| {
@@ -293,7 +291,4 @@ fn free_text_from_the_judge_counts_as_ask() {
     assert!(refused.contains("The user denied this call."), "{refused}");
 }
 
-#[test]
-fn stages_are_ordered_with_the_defaults() {
-    rig_defaults_test_support::assert_stages_ordered(SafetyJudgePlugin);
-}
+rig_defaults_test_support::stages_ordered_test!(SafetyJudgePlugin);

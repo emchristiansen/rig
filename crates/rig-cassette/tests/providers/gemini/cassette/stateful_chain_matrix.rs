@@ -17,18 +17,14 @@ use futures::FutureExt;
 use rig::completion::ToolDefinition;
 use rig::completion::{CompletionRequest, GenerationOptions, ProviderOptions, Reasoning};
 use rig::message::{
-    AssistantContent, Document, DocumentMediaType, DocumentSourceKind, Message, UserContent,
+    AssistantContent, DocumentContent, DocumentMediaType, DocumentSourceKind, Message, UserContent,
 };
 use rig::message::{ToolCall, ToolResultContent};
 use rig::providers::gemini;
 use rig::providers::gemini::cached_content::{CacheExpiry, NewCachedContent};
-use rig::providers::gemini::extension::{GeminiOptions, InteractionsOptions};
 use serde_json::{Value, json};
 
-use super::super::support::{
-    always_deleting_cached_contents, with_gemini_interactions_cassette,
-    with_gemini_prompt_caching_cassette,
-};
+use super::super::support::{always_deleting_cached_contents, with_gemini_cassette};
 
 const CACHE_MODEL: &str = gemini::completion::GEMINI_2_5_FLASH;
 const INTERACTIONS_MODEL: &str = "gemini-3-flash-preview";
@@ -84,7 +80,7 @@ fn ask(prompt: &str) -> CompletionRequest {
 #[tokio::test]
 async fn cached_content_lifecycle_chain() {
     const SCENARIO: &str = "stateful_chain_matrix/cached_content_lifecycle_chain";
-    with_gemini_prompt_caching_cassette(
+    with_gemini_cassette(
         "stateful_chain_matrix/cached_content_lifecycle_chain",
         |client: GeminiModels| async move {
             let caches = client.cached_contents();
@@ -315,7 +311,7 @@ async fn deleting_interactions<F: Future<Output = ()>>(
 #[tokio::test]
 async fn interactions_chain_with_tool_call() {
     const SCENARIO: &str = "stateful_chain_matrix/interactions_chain_with_tool_call";
-    with_gemini_interactions_cassette(
+    with_gemini_cassette(
         "stateful_chain_matrix/interactions_chain_with_tool_call",
         |client| async move {
             let stored = Arc::new(Mutex::new(Vec::new()));
@@ -328,13 +324,13 @@ async fn interactions_chain_with_tool_call() {
             deleting_interactions(&client, &stored, async {
                 let model = client.clone().interactions(INTERACTIONS_MODEL);
                 let params = |previous: Option<String>| {
-                    let mut options = GeminiOptions::new().store(true);
-                    if let Some(previous) = previous {
-                        options = options.interactions(
-                            InteractionsOptions::new().previous_interaction_id(previous),
-                        );
+                    let options = ProviderOptions::new().set(gemini::extension::STORE, true);
+                    match previous {
+                        Some(previous) => {
+                            options.set(gemini::extension::PREVIOUS_INTERACTION_ID, previous)
+                        }
+                        None => options,
                     }
-                    ProviderOptions::new().set(options)
                 };
 
                 let first = model
@@ -427,7 +423,7 @@ async fn interactions_chain_with_tool_call() {
 #[tokio::test]
 async fn file_uri_chain() {
     const SCENARIO: &str = "stateful_chain_matrix/file_uri_chain";
-    with_gemini_interactions_cassette(
+    with_gemini_cassette(
         "stateful_chain_matrix/file_uri_chain",
         |client| async move {
             let base = client.config.base_url.trim_end_matches('/').to_owned();
@@ -455,7 +451,7 @@ async fn file_uri_chain() {
 
             let body = async {
                 let document = Message::User {
-                    content: vec![UserContent::Document(Document {
+                    content: vec![UserContent::Document(DocumentContent {
                             data: DocumentSourceKind::Url(uri.clone()).into(),
                             media_type: Some(DocumentMediaType::TXT),
                             additional_params: None,

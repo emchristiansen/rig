@@ -25,10 +25,11 @@ fn chunk(bytes: &'static [u8]) -> Result<Bytes> {
     Ok(Bytes::from_static(bytes))
 }
 
-fn get() -> Request<Bytes> {
+fn get(mode: Mode) -> Request<RequestBody> {
     Request::builder()
         .uri("https://example.invalid/responses")
-        .body(Bytes::new())
+        .extension(mode)
+        .body(RequestBody::from(Bytes::new()))
         .expect("builds")
 }
 
@@ -37,7 +38,7 @@ fn text(frame: &str) -> FrameEvidence {
 }
 
 /// Read a streamed reply to its end, returning its chunks as handed on.
-async fn drained(response: StreamingResponse) -> Vec<Result<Bytes>> {
+async fn drained(response: Response<BoxedStream>) -> Vec<Result<Bytes>> {
     response.into_body().collect().await
 }
 
@@ -55,7 +56,10 @@ async fn a_streamed_reply_keeps_each_events_data_as_sent() {
     let tee = HttpFrameTee::new(transport, Framing::Sse, capacity(8));
     let kept = tee.frames();
 
-    let response = tee.send_streaming(get()).await.expect("the reply opens");
+    let response = tee
+        .send(get(Mode::Streaming))
+        .await
+        .expect("the reply opens");
     assert!(
         kept.snapshot().is_empty(),
         "nothing is kept before it is read"
@@ -104,7 +108,12 @@ async fn a_streamed_reply_keeps_only_its_most_recent_frames() {
     ]);
     let tee = HttpFrameTee::new(transport, Framing::Sse, capacity(2));
     let kept = tee.frames();
-    drained(tee.send_streaming(get()).await.expect("the reply opens")).await;
+    drained(
+        tee.send(get(Mode::Streaming))
+            .await
+            .expect("the reply opens"),
+    )
+    .await;
     assert_eq!(kept.take(), [text("2"), text("3")]);
     assert_eq!(kept.capacity(), capacity(2));
 
@@ -117,7 +126,7 @@ async fn a_streamed_reply_keeps_only_its_most_recent_frames() {
     let tee = HttpFrameTee::new(transport, Framing::Sse, capacity(2));
     let kept = tee.frames();
     let mut body = tee
-        .send_streaming(get())
+        .send(get(Mode::Streaming))
         .await
         .expect("the reply opens")
         .into_body();
@@ -174,7 +183,7 @@ async fn a_reply_is_handed_on_a_frame_at_a_time_with_its_bytes_unchanged() {
         let tee = HttpFrameTee::new(transport, Framing::Sse, capacity(frames));
         let kept = tee.frames();
         let mut body = tee
-            .send_streaming(get())
+            .send(get(Mode::Streaming))
             .await
             .expect("the reply opens")
             .into_body();
@@ -215,7 +224,12 @@ async fn a_failed_stream_keeps_the_frames_cut_before_it_failed() {
     ]);
     let tee = HttpFrameTee::new(transport, Framing::Sse, capacity(4));
     let kept = tee.frames();
-    let chunks = drained(tee.send_streaming(get()).await.expect("the reply opens")).await;
+    let chunks = drained(
+        tee.send(get(Mode::Streaming))
+            .await
+            .expect("the reply opens"),
+    )
+    .await;
     assert!(matches!(
         chunks.as_slice(),
         [Ok(first), Ok(rest), Err(Error::StreamEnded)]
@@ -235,13 +249,23 @@ async fn a_streamed_reply_is_cut_by_the_wires_framing() {
     let whole = SequencedStreamingHttpClient::new(vec![chunk(b"{\"a\":"), chunk(b" 1}")]);
     let tee = HttpFrameTee::new(whole, Framing::Whole, capacity(4));
     let kept = tee.frames();
-    drained(tee.send_streaming(get()).await.expect("the reply opens")).await;
+    drained(
+        tee.send(get(Mode::Streaming))
+            .await
+            .expect("the reply opens"),
+    )
+    .await;
     assert_eq!(kept.snapshot(), [text("{\"a\": 1}")]);
 
     let lines = SequencedStreamingHttpClient::new(vec![chunk(b"{\"n\":1}\n{\"n\""), chunk(b":2}")]);
     let tee = HttpFrameTee::new(lines, Framing::Ndjson, capacity(4));
     let kept = tee.frames();
-    drained(tee.send_streaming(get()).await.expect("the reply opens")).await;
+    drained(
+        tee.send(get(Mode::Streaming))
+            .await
+            .expect("the reply opens"),
+    )
+    .await;
     assert_eq!(kept.snapshot(), [text("{\"n\":1}"), text("{\"n\":2}")]);
 }
 
@@ -257,12 +281,14 @@ async fn a_unary_reply_is_kept_once_its_body_is_read() {
         capacity(4),
     );
     let kept = tee.frames();
-    let response = tee.send::<Bytes, Bytes>(get()).await.expect("answers");
+    let response = tee.send(get(Mode::Unary)).await.expect("answers");
     assert!(
         kept.snapshot().is_empty(),
         "nothing is kept before it is read"
     );
-    let handed_on = response.into_body().await.expect("the body reads");
+    let handed_on = http_client::read_all(response.into_body())
+        .await
+        .expect("the body reads");
     assert_eq!(handed_on, Bytes::from_static(body));
     assert_eq!(kept.snapshot(), [text("{ \"id\" : \"resp_1\" }")]);
     assert_eq!(tee.inner().requests().len(), 1);
@@ -274,8 +300,10 @@ async fn a_unary_reply_is_kept_once_its_body_is_read() {
         capacity(4),
     );
     let kept = tee.frames();
-    let response = tee.send::<Bytes, Bytes>(get()).await.expect("answers");
-    response.into_body().await.expect("the body reads");
+    let response = tee.send(get(Mode::Unary)).await.expect("answers");
+    http_client::read_all(response.into_body())
+        .await
+        .expect("the body reads");
     assert_eq!(kept.snapshot(), [text("one"), text("two")]);
 
     let not_text = HttpFrameTee::new(
@@ -284,13 +312,15 @@ async fn a_unary_reply_is_kept_once_its_body_is_read() {
         capacity(1),
     );
     let kept = not_text.frames();
-    not_text
-        .send::<Bytes, Bytes>(get())
-        .await
-        .expect("answers")
-        .into_body()
-        .await
-        .expect("the body reads");
+    http_client::read_all(
+        not_text
+            .send(get(Mode::Unary))
+            .await
+            .expect("answers")
+            .into_body(),
+    )
+    .await
+    .expect("the body reads");
     assert_eq!(kept.last(), Some(FrameEvidence::Bytes(vec![0xff, 0x7b])));
 }
 
@@ -424,8 +454,10 @@ async fn a_unary_reply_keeps_every_frame_of_its_body_whatever_the_capacity() {
         capacity(2),
     );
     let kept = tee.frames();
-    let response = tee.send::<Bytes, Bytes>(get()).await.expect("answers");
-    response.into_body().await.expect("the body reads");
+    let response = tee.send(get(Mode::Unary)).await.expect("answers");
+    http_client::read_all(response.into_body())
+        .await
+        .expect("the body reads");
     let frames = kept.snapshot();
     assert_eq!(
         frames.len(),
@@ -615,7 +647,7 @@ async fn the_refused_frame_is_the_newest_kept_whatever_follows_it_in_its_chunk()
     }
 }
 
-/// A reply the driver does not stream, here a 201 that a transport returned
+/// A reply the driver does not stream, here a 503 that a transport returned
 /// as a response, is handed on as the transport delivered it and none of it
 /// is kept: the driver reads it into its error in a bounded number of
 /// chunks, and a body cut into one piece per event would be counted, and
@@ -637,7 +669,7 @@ async fn a_reply_the_driver_does_not_stream_is_handed_on_untouched_and_not_kept(
             http::HeaderValue::from_static("text/event-stream"),
         );
         NonSuccessStreamingClient {
-            status: http::StatusCode::CREATED,
+            status: http::StatusCode::SERVICE_UNAVAILABLE,
             headers,
             body: Bytes::from(body.clone()),
         }
@@ -646,7 +678,10 @@ async fn a_reply_the_driver_does_not_stream_is_handed_on_untouched_and_not_kept(
     // Handed on in the transport's one chunk.
     let tee = HttpFrameTee::new(refusing(), Framing::Sse, capacity(8));
     let kept = tee.frames();
-    let response = tee.send_streaming(get()).await.expect("the reply opens");
+    let response = tee
+        .send(get(Mode::Streaming))
+        .await
+        .expect("the reply opens");
     let chunks: Vec<Bytes> = drained(response)
         .await
         .into_iter()
@@ -683,7 +718,7 @@ async fn a_reply_the_driver_does_not_stream_is_handed_on_untouched_and_not_kept(
     assert_eq!(teed.report(), bare.report());
     assert_eq!(
         teed.provider_response_status(),
-        Some(http::StatusCode::CREATED)
+        Some(http::StatusCode::SERVICE_UNAVAILABLE)
     );
     assert_eq!(
         teed.provider_response_body(),

@@ -2,7 +2,6 @@ use super::*;
 use crate::error::{CorruptFrame, FrameEvidence};
 use crate::responses_api::streaming::decode_frame;
 use rig_http::http_client::Error;
-use rig_http::ws_client::WebSocketConnection as _;
 use std::collections::VecDeque;
 
 /// A connection that hands out queued frames and records what it is sent.
@@ -23,7 +22,7 @@ impl Queue {
     }
 }
 
-impl rig_http::ws_client::WebSocketConnection for Queue {
+impl WebSocketConnection for Queue {
     fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, Result<()>> {
         self.sent.push(frame);
         Box::pin(std::future::ready(Ok(())))
@@ -37,9 +36,6 @@ impl rig_http::ws_client::WebSocketConnection for Queue {
         self.closed = true;
         Box::pin(std::future::ready(Ok(())))
     }
-}
-
-impl WebSocketConnection for Queue {
     fn recv_ready(&mut self) -> WasmBoxedFuture<'_, Result<ReadyFrame>> {
         let ready = match self.inbound.pop_front() {
             Some(frame) => ReadyFrame::Frame(frame),
@@ -130,21 +126,19 @@ async fn writes_flushes_and_closes_pass_through_unkept() {
 async fn a_boxed_tee_keeps_frames_and_forwards_missing_capabilities() {
     struct Plain(Queue);
 
-    impl rig_http::ws_client::WebSocketConnection for Plain {
+    impl WebSocketConnection for Plain {
         fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, Result<()>> {
             self.0.send(frame)
         }
 
         fn recv(&mut self) -> WasmBoxedFuture<'_, Result<Option<Frame>>> {
-            rig_http::ws_client::WebSocketConnection::recv(&mut self.0)
+            WebSocketConnection::recv(&mut self.0)
         }
 
         fn close(&mut self, frame: Option<CloseFrame>) -> WasmBoxedFuture<'_, Result<()>> {
             self.0.close(frame)
         }
     }
-
-    impl WebSocketConnection for Plain {}
 
     let tee = FrameTee::new(Plain(Queue::of([text("only")])), capacity(1));
     let kept = tee.frames();

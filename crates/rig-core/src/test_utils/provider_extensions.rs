@@ -1,6 +1,6 @@
 //! Helpers for the typed provider-options tests: the body a request encodes
 //! to, a recorded reply read out of a cassette and decoded as a live call
-//! decodes it, and the check that an `Options` type writes no leaf the
+//! decodes it, and the check that a provider's keys write no leaf the
 //! mapped options or the request own.
 
 use std::collections::BTreeSet;
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::completion::{CacheRetention, Effort, Reasoning, ServiceTier, Verbosity};
 use crate::completion::{
-    CompletionRequest, CompletionResponse, GenerationOptions, OnUnsupported, ProviderExtension,
+    CompletionRequest, CompletionResponse, ExtraKey, GenerationOptions, OnUnsupported,
     ProviderOptions, ToolDefinition,
 };
 use crate::error::ProviderError;
@@ -37,29 +37,20 @@ where
     Ok(json_body(&encoded.request))
 }
 
-/// A one-message request carrying `options` as `P`'s entry.
-pub(crate) fn request_with<P: ProviderExtension>(options: &P::Options) -> CompletionRequest {
-    let options = ProviderOptions::new()
-        .with::<P>(options)
-        .unwrap_or_else(|error| panic!("the options are sections: {error}"));
-    CompletionRequest::new("hi").provider_options(options)
-}
-
-/// The unary body a one-message request with `options` as `P`'s entry
-/// sends on `wire`.
-pub(crate) fn body_with<P, W>(wire: &W, options: &P::Options) -> Value
+/// The unary body a one-message request with `options` sends on `wire`.
+pub(crate) fn body_of<W>(wire: &W, options: ProviderOptions) -> Value
 where
-    P: ProviderExtension,
     W: Wire<Op = Completion, Payload = Encoded>,
 {
-    encoded_body(wire, request_with::<P>(options), Mode::Unary)
+    let request = CompletionRequest::new("hi").provider_options(options);
+    encoded_body(wire, request, Mode::Unary)
         .unwrap_or_else(|error| panic!("the request encodes: {error}"))
 }
 
-/// The reply body of recorded interaction `index` of
-/// `rig-cassette/fixtures/cassettes/<provider>/<scenario>.yaml`, a
-/// single-quoted scalar. Read here rather than with a YAML dependency, and
-/// never written.
+/// The reply body of recorded interaction `index` (from 0) of
+/// `rig-cassette/fixtures/cassettes/<provider>/<scenario>.yaml`, a unary
+/// body or an event stream, as
+/// [`raw_parity::recorded_reply`](super::raw_parity::recorded_reply) reads it.
 pub(crate) fn recorded_reply(provider: &str, scenario: &str, index: usize) -> String {
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../rig-cassette/fixtures/cassettes")
@@ -67,24 +58,27 @@ pub(crate) fn recorded_reply(provider: &str, scenario: &str, index: usize) -> St
         .join(format!("{scenario}.yaml"));
     let text = std::fs::read_to_string(&file)
         .unwrap_or_else(|error| panic!("{} should be readable: {error}", file.display()));
-    let interaction = text
-        .split("\n---\n")
-        .nth(index)
-        .unwrap_or_else(|| panic!("{} should record interaction {index}", file.display()));
-    let reply = interaction
-        .split_once("\nthen:")
-        .unwrap_or_else(|| panic!("{} should record a reply", file.display()))
-        .1;
-    let body = reply
-        .split_once("  body: '")
-        .unwrap_or_else(|| panic!("{} should record a single-quoted body", file.display()))
-        .1
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .trim_end_matches('\'');
-    body.replace("''", "'")
+    let body = super::raw_parity::recorded_reply(&text, index + 1)
+        .unwrap_or_else(|| panic!("{} should record reply {index}", file.display()));
+    String::from_utf8(body.to_vec())
+        .unwrap_or_else(|error| panic!("{} should record a text body: {error}", file.display()))
+}
+
+/// The value reply key `key` reads from `reply`, which must decode.
+pub(crate) fn extra_of<K: ExtraKey>(reply: &CompletionResponse, key: K) -> Option<K::Value> {
+    reply
+        .extra(key)
+        .unwrap_or_else(|error| panic!("the reply field decodes: {error}"))
+}
+
+/// A reply of `provider` on route `api` whose `raw` document is `raw`.
+pub(crate) fn raw_reply(api: &'static str, provider: &str, raw: Value) -> CompletionResponse {
+    CompletionResponse::new(
+        Vec::new(),
+        crate::completion::Usage::new(),
+        crate::completion::message::Origin::new(api, provider, "model"),
+        raw,
+    )
 }
 
 /// `body`, a unary reply, decoded by `wire` as a live call decodes it.
@@ -98,40 +92,6 @@ where
         .call(CompletionRequest::new("hi"))
         .await
         .unwrap_or_else(|error| panic!("the reply decodes: {error}"))
-}
-
-/// The event stream of recorded interaction `index` of
-/// `rig-cassette/fixtures/cassettes/<provider>/<scenario>.yaml`, a `|+`
-/// literal block. Read here rather than with a YAML dependency, and never
-/// written.
-pub(crate) fn recorded_stream(provider: &str, scenario: &str, index: usize) -> String {
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../rig-cassette/fixtures/cassettes")
-        .join(provider)
-        .join(format!("{scenario}.yaml"));
-    let text = std::fs::read_to_string(&file)
-        .unwrap_or_else(|error| panic!("{} should be readable: {error}", file.display()));
-    let interaction = text
-        .split("\n---\n")
-        .nth(index)
-        .unwrap_or_else(|| panic!("{} should record interaction {index}", file.display()));
-    let reply = interaction
-        .split_once("\nthen:")
-        .unwrap_or_else(|| panic!("{} should record a reply", file.display()))
-        .1;
-    let block = reply
-        .split_once("  body: |+\n")
-        .unwrap_or_else(|| panic!("{} should record an event stream", file.display()))
-        .1;
-    let mut body = String::new();
-    for line in block.lines() {
-        if !line.is_empty() && !line.starts_with("    ") {
-            break;
-        }
-        body.push_str(line.get(4..).unwrap_or_default());
-        body.push('\n');
-    }
-    body
 }
 
 /// `body`, an event stream, folded by `wire` as a live stream folds it.
@@ -307,26 +267,20 @@ where
     reserved
 }
 
-/// Assert `options`, fully set, writes no leaf the request or a mapped
-/// generation option writes on any of `wires`: no two typed knobs set the
-/// same JSON leaf. A provider leaf may sit beside a reserved one under the
-/// same object (`/reasoning/exclude` beside `/reasoning/effort`), never on
-/// it, above it or below it.
-pub(crate) fn assert_no_reserved_leaf<P, W>(wires: &[W], options: &P::Options)
+/// Assert the typed keys `options` sets for `provider`, every one of them,
+/// write no leaf the request or a mapped generation option writes on any
+/// of `wires`: no two typed knobs set the same JSON leaf. A provider leaf
+/// may sit beside a reserved one under the same object
+/// (`/reasoning/exclude` beside `/reasoning/effort`), never on it, above it
+/// or below it.
+pub(crate) fn assert_keys_reserve_no_leaf<W>(wires: &[W], provider: &str, options: &ProviderOptions)
 where
-    P: ProviderExtension,
     W: Wire<Op = Completion, Payload = Encoded>,
 {
     let reserved = reserved_leaves(wires);
-    let sections = serde_json::to_value(options).unwrap_or_else(|error| panic!("{error}"));
-    let Value::Object(sections) = sections else {
-        panic!("{} options are an object of sections", P::PROVIDER);
-    };
+    let sections = options.sections(provider).unwrap_or_default();
     assert!(!sections.is_empty(), "the options set no field");
     for (section, fields) in &sections {
-        if fields.as_object().is_some_and(|fields| fields.is_empty()) {
-            continue;
-        }
         let mut written = BTreeSet::new();
         leaves(fields, "", &mut written);
         for leaf in &written {
@@ -337,8 +291,7 @@ where
             });
             assert!(
                 clash.is_none(),
-                "{}.{section} writes `{leaf}`, which `{}` owns",
-                P::PROVIDER,
+                "{provider}.{section} writes `{leaf}`, which `{}` owns",
                 clash.map(String::as_str).unwrap_or_default()
             );
         }

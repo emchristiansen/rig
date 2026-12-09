@@ -91,6 +91,7 @@ fn a_models_dev_row_becomes_a_spec() {
     assert_eq!(claude.max_input_tokens, Some(180_000));
     assert_eq!(claude.input_limit(), Some(180_000));
     assert_eq!(claude.max_output_tokens, Some(64_000));
+    assert_eq!(claude.output_limit(), Some(64_000));
     let details = &claude.details;
     assert_eq!(details.description.as_deref(), Some("A model for tests"));
     assert_eq!(details.release_date.as_deref(), Some("2026-01-01"));
@@ -437,6 +438,17 @@ fn edit_distance_counts_single_character_edits() {
 }
 
 #[test]
+fn closest_name_finds_a_typo_and_not_another_word() {
+    assert_eq!(
+        lookup::closest_name("inptu", ["output", "input"]),
+        Some("input")
+    );
+    assert_eq!(lookup::closest_name("output", ["input"]), None);
+    // A short word still allows one edit; a tie goes to the name sorting first.
+    assert_eq!(lookup::closest_name("ab", ["ac", "aa"]), Some("aa"));
+}
+
+#[test]
 fn catalog_only_providers_have_entries_and_no_preset() {
     let catalog = models_dev(SAMPLE).expect("parses");
     let bedrock = spec(&catalog, "aws_bedrock", "us.anthropic.claude-x-v1:0");
@@ -619,6 +631,25 @@ fn a_cache_retention_the_model_does_not_honour_is_refused() {
         model
             .validate(&GenerationOptions::default().cache(CacheRetention::Short))
             .is_ok()
+    );
+}
+
+/// A reply never outgrows the window, so a listed output limit above it
+/// is held to it; with no window known the listed limit stands.
+#[test]
+fn the_output_limit_is_held_to_the_window() {
+    let ollama = ProviderId::catalog("ollama").expect("a known vendor");
+    let spec = ModelSpec::new(ollama, "m").with_max_output_tokens(262_144);
+    assert_eq!(spec.output_limit(), Some(262_144));
+    assert_eq!(
+        spec.with_context_window(131_072).output_limit(),
+        Some(131_072)
+    );
+    assert_eq!(
+        ModelSpec::new(ollama, "m")
+            .with_context_window(8_192)
+            .output_limit(),
+        None
     );
 }
 
@@ -1202,29 +1233,10 @@ fn check_refuses_what_the_catalog_refuses_and_the_rest_is_the_wires() {
     );
 }
 
-/// The sync's time reads as seconds since the epoch, across leap days and
-/// centuries, and nothing else reads.
+/// The sync's time reads as a time in 2026 or later, so a file that does
+/// not parse, which reads as the Unix epoch, fails here.
 #[test]
 fn the_generation_time_is_an_rfc_3339_utc_time() {
-    for (time, seconds) in [
-        ("1970-01-01T00:00:00Z", 0),
-        ("2000-03-01T00:00:00Z", 951_868_800),
-        ("2024-02-29T12:00:00Z", 1_709_208_000),
-        ("2026-10-07T06:50:11Z", 1_791_355_811),
-    ] {
-        assert_eq!(unix_seconds(time), Some(seconds), "{time}");
-    }
-    for not_a_time in [
-        "",
-        "2026-10-07",
-        "2026-10-07T06:50:11",
-        "2026-10-07T06:50:11+00:00",
-        "2026-13-07T06:50:11Z",
-        "2026-10-07T24:00:00Z",
-        "2026-1O-07T06:50:11Z",
-    ] {
-        assert_eq!(unix_seconds(not_a_time), None, "{not_a_time}");
-    }
     let generated = Catalog::generated_at();
     assert!(
         generated > UNIX_EPOCH + Duration::from_secs(1_767_225_600),
@@ -1424,6 +1436,64 @@ fn a_models_dev_refresh_updates_what_rig_does_not_pin() {
 }
 
 #[test]
+fn a_reasoning_setting_as_text_reads_and_prints_for_its_model() {
+    let budgeted = ReasoningSupport::Listed {
+        levels: Vec::new(),
+        budget: Some(1024..=32000),
+        can_disable: false,
+        default: None,
+    };
+    let budget = |tokens| Ok(Some(Reasoning::Budget { tokens }));
+    assert_eq!(budgeted.parse("high"), budget(16384));
+    assert_eq!(budgeted.parse(" 4096 tokens "), budget(4096));
+    assert_eq!(budgeted.parse("default"), Ok(None));
+    for refused in ["999999 tokens", "hihg", "off", "xhigh", "4096"] {
+        assert!(budgeted.parse(refused).is_err(), "{refused}");
+    }
+    let leveled = ReasoningSupport::Listed {
+        levels: vec![Effort::Low, Effort::High],
+        budget: None,
+        can_disable: true,
+        default: None,
+    };
+    assert_eq!(
+        leveled.parse("high"),
+        Ok(Some(Reasoning::Effort(Effort::High)))
+    );
+    assert!(leveled.parse("4096 tokens").is_err());
+    // A model whose controls the catalog does not list refuses nothing.
+    let unknown = ReasoningSupport::Unknown { default: None };
+    assert_eq!(
+        unknown.parse("xhigh"),
+        Ok(Some(Reasoning::Effort(Effort::XHigh)))
+    );
+    assert!(unknown.parse("hihg").is_err());
+
+    let settings = [
+        None,
+        Some(Reasoning::Budget { tokens: 2048 }),
+        Some(Reasoning::Budget { tokens: 5000 }),
+        Some(Reasoning::Budget { tokens: 16384 }),
+    ];
+    let names: Vec<String> = settings.iter().map(|&s| budgeted.name_of(s)).collect();
+    assert_eq!(names, ["default", "low", "5000 tokens", "high"]);
+    for setting in settings {
+        assert_eq!(budgeted.parse(&budgeted.name_of(setting)), Ok(setting));
+    }
+    for choice in leveled.choices() {
+        let name = leveled.name_of(choice.reasoning);
+        assert_eq!(leveled.parse(&name), Ok(choice.reasoning), "{name}");
+    }
+
+    for text in ["default", "off", "max", "16384 tokens", " high "] {
+        assert!(ReasoningSupport::reads(text), "{text}");
+    }
+    for text in ["hihg", "16384", "many tokens", ""] {
+        assert!(!ReasoningSupport::reads(text), "{text}");
+    }
+}
+
+#[test]
 fn reasoning_choices_and_default_options_follow_the_spec() {
     let budgeted = ReasoningSupport::Listed {
         levels: Vec::new(),
@@ -1451,7 +1521,11 @@ fn reasoning_choices_and_default_options_follow_the_spec() {
     assert_eq!(off, Ok(Some(Reasoning::Off)));
     assert_eq!(
         budgeted.named("xhigh").map_err(|why| why.to_string()),
-        Err("the reasoning settings are default, off, low, medium, high, not `xhigh`".to_owned())
+        Err(
+            "the reasoning settings are default, off, low, medium, high, or 1024 to 4096 tokens, \
+             not `xhigh`"
+                .to_owned()
+        )
     );
 
     let provider = ProviderId::catalog("anthropic").expect("a known vendor");
@@ -1477,7 +1551,22 @@ fn the_builtin_catalog_lists_gemini_4_argon_and_gpt_6_input_limits() {
             argon.reasoning.supported() && argon.pricing.is_some(),
             "{vendor}"
         );
+        let neon = spec(catalog, vendor, "gemini-4-neon");
+        assert_eq!(neon.display_name, "Gemini 4 Neon", "{vendor}");
+        assert!(
+            neon.reasoning.supported() && neon.pricing.is_some(),
+            "{vendor}"
+        );
     }
+    assert_eq!(
+        spec(catalog, "gcp.gemini", "gemini-4-neon")
+            .reasoning
+            .default_effort(),
+        Some(Effort::High)
+    );
+    let grok_build = spec(catalog, "xai", "grok-build-0.1");
+    assert_eq!(grok_build.context_window, Some(500_000));
+    assert_eq!(grok_build.reasoning.default_effort(), Some(Effort::High));
     let astra = spec(catalog, "chatgpt", "gpt-6-astra");
     assert_eq!(astra.context_window, Some(1_050_000));
     assert_eq!(astra.input_limit(), Some(922_000));
@@ -1542,5 +1631,121 @@ fn a_models_dev_refresh_follows_the_api_a_model_moves_to() {
     assert_eq!(
         sent_to(&refreshed, "glm-5.3"),
         (Some(Format::Anthropic), false)
+    );
+}
+
+/// Every key a row declares but `rig` pins, `limit` and `cost` by part, each
+/// under the name the row writes it by, and nothing else does.
+#[test]
+fn every_row_key_pins_and_nothing_else_does() {
+    let fields = |path: &[&str]| row::known_fields(path).unwrap_or_default();
+    let parts = |outer: &'static str| {
+        fields(&[outer])
+            .into_iter()
+            .map(move |part| format!("{outer}.{part}"))
+    };
+    let keys: Vec<String> = fields(&[])
+        .into_iter()
+        .filter(|key| !matches!(*key, "limit" | "cost" | "rig"))
+        .map(str::to_owned)
+        .chain(parts("limit"))
+        .chain(parts("cost"))
+        .collect();
+    assert!(
+        ["canonical_model_id", "name", "limit.input", "cost.tiers"]
+            .iter()
+            .all(|key| keys.iter().any(|listed| listed == key)),
+        "{keys:?}"
+    );
+    let mut pins = Vec::new();
+    for key in &keys {
+        let pin = serde_json::from_value::<row::Pinned>(key.as_str().into())
+            .unwrap_or_else(|error| panic!("`{key}` does not pin: {error}"));
+        let written = serde_json::to_value(pin).expect("a pin writes");
+        assert_eq!(written, key.as_str(), "{key}");
+        assert!(!pins.contains(&pin), "{key} pins what another key does");
+        pins.push(pin);
+    }
+    for key in ["rig", "limit", "cost", "limit.size", "name.first", "id"] {
+        let read = serde_json::from_value::<row::Pinned>(key.into());
+        assert!(read.is_err(), "{key}");
+    }
+}
+
+/// A pinned key stays through a refresh, `canonical_model_id` and a part of
+/// `limit` among them, and what is not pinned follows the fetched copy.
+#[test]
+fn a_pinned_canonical_model_id_and_limit_part_stay_through_a_refresh() {
+    let base = strict(
+        r#"{"anthropic": {"models": {"claude-x-pin": {
+          "name": "X", "canonical_model_id": "claude-x", "tool_call": true,
+          "reasoning": false, "modalities": {"input": ["text"]},
+          "limit": {"context": 1000, "output": 100},
+          "rig": {"pinned": ["canonical_model_id", "limit.context"]}
+        }}}}"#,
+    )
+    .expect("reads");
+    let fetched = models_dev(
+        r#"{"anthropic": {"models": {"claude-x-pin": {
+          "name": "Y", "canonical_model_id": "other", "limit": {"context": 5, "output": 7}
+        }}}}"#,
+    )
+    .expect("reads");
+    let refreshed = base.with_models_dev(&fetched);
+    let after = spec(&refreshed, "anthropic", "claude-x-pin");
+    assert_eq!(
+        after.details.canonical_model_id.as_deref(),
+        Some("claude-x")
+    );
+    assert_eq!(
+        (after.context_window, after.max_output_tokens),
+        (Some(1000), Some(7))
+    );
+    assert_eq!(after.display_name, "Y");
+    assert!(after.tools, "a key the copy leaves out stays");
+}
+
+/// A name-only override keeps what the row under it holds that JSON spells
+/// as `null`: a provider body that is `null`, and a price that is not
+/// finite.
+#[test]
+fn a_name_only_override_keeps_a_null_provider_body_and_a_non_finite_price() {
+    let ollama = ProviderId::catalog("ollama").expect("a known vendor");
+    let details = ModelDetails {
+        provider: Some(ProviderOverride {
+            body: Some(serde_json::Value::Null),
+            ..ProviderOverride::default()
+        }),
+        ..ModelDetails::default()
+    };
+    let mut catalog = Catalog::default();
+    catalog.insert(
+        ModelSpec::new(ollama, "m")
+            .with_details(details)
+            .with_pricing(Pricing::new(f64::INFINITY, 1.0)),
+    );
+    let overrides =
+        Catalog::from_overrides(r#"{"ollama": {"models": {"m": {"name": "M"}}}}"#, &catalog)
+            .expect("the model is listed in the catalog it is laid over");
+    let overridden = catalog.with_overrides(&overrides);
+    let named = spec(&overridden, "ollama", "m");
+    assert_eq!(named.display_name, "M");
+    assert_eq!(
+        named.details.provider.as_ref().map(|p| p.body.clone()),
+        Some(Some(serde_json::Value::Null))
+    );
+    assert_eq!(named.pricing, Some(Pricing::new(f64::INFINITY, 1.0)));
+}
+
+/// A spec that takes no input writes its row with the empty list, as
+/// models.dev spells a row's modalities.
+#[test]
+fn a_spec_with_no_input_writes_an_empty_input_list() {
+    let ollama = ProviderId::catalog("ollama").expect("a known vendor");
+    let mut bare = ModelSpec::new(ollama, "m");
+    bare.input = Modalities::default();
+    assert_eq!(
+        bare.to_row_json().get("modalities"),
+        Some(&serde_json::json!({"input": []}))
     );
 }

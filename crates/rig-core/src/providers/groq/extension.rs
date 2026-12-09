@@ -1,21 +1,17 @@
-//! Groq's typed request options and reply extras
+//! Groq's typed request options and reply keys
 //! (<https://console.groq.com/docs/api-reference>).
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::groq::extension::{GroqOptions, ReasoningFormat};
+//! use rig_core::providers::groq::extension::{self as groq, ReasoningFormat};
 //!
-//! let options = GroqOptions::new().reasoning_format(ReasoningFormat::Parsed);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").opt(groq::REASONING_FORMAT, ReasoningFormat::Parsed);
 //! # let _ = request;
 //! ```
 
 use serde::Serialize;
-use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
-use crate::message::Api;
+use crate::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 
 /// Groq's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,37 +19,35 @@ pub struct GroqExt;
 
 impl ProviderExtension for GroqExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = GroqOptions;
-    type Extras = GroqExtras;
 }
 
-/// Groq's request options.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GroqOptions {
-    /// The fields every route takes.
-    #[serde(rename = "*")]
-    pub shared: GroqShared,
+/// The keys Groq takes, on every route.
+#[derive(Clone, Copy, Debug)]
+pub struct GroqShared(());
+
+impl Supports<GroqShared> for GroqExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// The fields Groq takes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GroqShared {
-    /// How the reply carries the reasoning. Excludes `include_reasoning`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_format: Option<ReasoningFormat>,
-    /// Whether the reply carries the reasoning. Excludes
-    /// `reasoning_format`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_reasoning: Option<bool>,
-    /// Which sites the built-in web search may read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub search_settings: Option<SearchSettings>,
-    /// Whether the reply cites its documents.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub citation_options: Option<CitationOptions>,
+impl OptionSchema for GroqShared {
+    type Provider = GroqExt;
 }
+
+/// `reasoning_format`: how the reply carries the reasoning. Groq refuses
+/// it beside [`INCLUDE_REASONING`].
+pub const REASONING_FORMAT: Opt<GroqShared, ReasoningFormat> =
+    Opt::new(GroqShared(()), &["reasoning_format"]);
+/// `include_reasoning`: whether the reply carries the reasoning. Groq
+/// refuses it beside [`REASONING_FORMAT`], so the Chat wire refuses it
+/// there, and under `OnUnsupported::Ignore` sends the format alone.
+pub const INCLUDE_REASONING: Opt<GroqShared, bool> =
+    Opt::new(GroqShared(()), &["include_reasoning"]);
+/// `search_settings`: which sites the built-in web search may read.
+pub const SEARCH_SETTINGS: Opt<GroqShared, SearchSettings> =
+    Opt::new(GroqShared(()), &["search_settings"]);
+/// `citation_options`: whether the reply cites its documents.
+pub const CITATION_OPTIONS: Opt<GroqShared, CitationOptions> =
+    Opt::new(GroqShared(()), &["citation_options"]);
 
 /// How a reply carries the reasoning.
 #[non_exhaustive]
@@ -119,82 +113,42 @@ impl SearchSettings {
     }
 }
 
-impl GroqOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// Groq's reply keys.
+pub mod reply {
+    use serde_json::Value;
 
-    /// Carry the reasoning as `format`, in place of `include_reasoning`.
-    pub fn reasoning_format(mut self, format: ReasoningFormat) -> Self {
-        self.shared.reasoning_format = Some(format);
-        self.shared.include_reasoning = None;
-        self
-    }
+    use super::GroqShared;
+    use crate::completion::Extra;
 
-    /// Whether the reply carries the reasoning, in place of
-    /// `reasoning_format`.
-    pub fn include_reasoning(mut self, include: bool) -> Self {
-        self.shared.include_reasoning = Some(include);
-        self.shared.reasoning_format = None;
-        self
-    }
-
-    /// Restrict the built-in web search by `settings`.
-    pub fn search_settings(mut self, settings: SearchSettings) -> Self {
-        self.shared.search_settings = Some(settings);
-        self
-    }
-
-    /// Whether the reply cites its documents.
-    pub fn citation_options(mut self, citations: CitationOptions) -> Self {
-        self.shared.citation_options = Some(citations);
-        self
-    }
-}
-
-impl ExtensionOptions for GroqOptions {
-    type Ext = GroqExt;
-}
-
-/// Groq's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GroqExtras {
-    /// Groq's own envelope, such as the request id.
-    pub x_groq: Option<Value>,
-    /// Seconds the request queued.
-    pub queue_time: Option<f64>,
-    /// Seconds spent on the prompt.
-    pub prompt_time: Option<f64>,
-    /// Seconds spent on the completion.
-    pub completion_time: Option<f64>,
-    /// Seconds in all.
-    pub total_time: Option<f64>,
-    /// Usage per model, for compound systems.
-    pub usage_breakdown: Option<Value>,
-    /// The service tier that served the request.
-    pub service_tier: Option<String>,
-    /// The built-in tools the model ran.
-    pub executed_tools: Option<Vec<Value>>,
-    /// The backend configuration's fingerprint.
-    pub system_fingerprint: Option<String>,
-}
-
-impl ReplyExtras for GroqExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            x_groq: reply_field(raw, "/x_groq")?,
-            queue_time: reply_field(raw, "/usage/queue_time")?,
-            prompt_time: reply_field(raw, "/usage/prompt_time")?,
-            completion_time: reply_field(raw, "/usage/completion_time")?,
-            total_time: reply_field(raw, "/usage/total_time")?,
-            usage_breakdown: reply_field(raw, "/usage_breakdown")?,
-            service_tier: reply_field(raw, "/service_tier")?,
-            executed_tools: reply_field(raw, "/choices/0/message/executed_tools")?,
-            system_fingerprint: reply_field(raw, "/system_fingerprint")?,
-        })
-    }
+    /// `x_groq`: Groq's own envelope, such as the request id.
+    pub const X_GROQ: Extra<GroqShared, Value> = Extra::new(GroqShared(()), &["x_groq"]);
+    /// `usage.queue_time`: seconds the request queued.
+    pub const QUEUE_TIME: Extra<GroqShared, f64> =
+        Extra::new(GroqShared(()), &["usage", "queue_time"]);
+    /// `usage.prompt_time`: seconds spent on the prompt.
+    pub const PROMPT_TIME: Extra<GroqShared, f64> =
+        Extra::new(GroqShared(()), &["usage", "prompt_time"]);
+    /// `usage.completion_time`: seconds spent on the completion.
+    pub const COMPLETION_TIME: Extra<GroqShared, f64> =
+        Extra::new(GroqShared(()), &["usage", "completion_time"]);
+    /// `usage.total_time`: seconds in all.
+    pub const TOTAL_TIME: Extra<GroqShared, f64> =
+        Extra::new(GroqShared(()), &["usage", "total_time"]);
+    /// `usage_breakdown`: usage per model, for compound systems.
+    pub const USAGE_BREAKDOWN: Extra<GroqShared, Value> =
+        Extra::new(GroqShared(()), &["usage_breakdown"]);
+    /// `service_tier`: the service tier that served the request.
+    pub const SERVICE_TIER: Extra<GroqShared, String> =
+        Extra::new(GroqShared(()), &["service_tier"]);
+    /// The first choice's `message.executed_tools`: the built-in tools the
+    /// model ran.
+    pub const EXECUTED_TOOLS: Extra<GroqShared, Vec<Value>> = Extra::new(
+        GroqShared(()),
+        &["choices", "0", "message", "executed_tools"],
+    );
+    /// `system_fingerprint`: the backend configuration's fingerprint.
+    pub const SYSTEM_FINGERPRINT: Extra<GroqShared, String> =
+        Extra::new(GroqShared(()), &["system_fingerprint"]);
 }
 
 #[cfg(test)]

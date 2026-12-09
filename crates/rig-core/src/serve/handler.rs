@@ -9,7 +9,7 @@
 
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     task::Poll,
@@ -17,20 +17,18 @@ use std::{
 
 use futures::StreamExt;
 
+use crate::lock;
 use crate::{
     completion::UnsupportedOption,
-    effect::{Answered, EffectId, EffectKind, HandlerDescriptor, HandlerKey},
+    effect::{Answered, EffectId, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey},
     error::{ErrorKind, ErrorReport},
-    streaming::{Item, Relayed, StreamEvent, StreamEvents},
+    streaming::Relayed,
     tool::Touches,
-    wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync},
+    wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync},
 };
 
 #[cfg(test)]
 mod tests;
-
-/// Boxed handler reply future, `Send` on native targets and locally polled on WASM.
-pub type HandlerFuture<'a> = WasmBoxedFuture<'a, Reply>;
 
 /// A registered effect handler returning an outcome or an owned stream.
 ///
@@ -46,19 +44,16 @@ pub type HandlerFuture<'a> = WasmBoxedFuture<'a, Reply>;
 ///
 /// The returned future must be `Send` natively (it runs inside the driver's
 /// task; the bound is the crate's `WasmCompatSend` marker, a no-op on
-/// browser wasm). `Self::Family` is what a typed key can be proven against
-/// (a typed registration); a handler with no one
-/// family names [`crate::effect::family::Dynamic`].
+/// browser wasm).
 ///
 /// A handler holding an `Rc` or a `Cell` is refused natively:
 ///
 /// ```compile_fail
 /// use std::rc::Rc;
-/// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor, family}};
+/// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor}};
 ///
 /// struct Local(Rc<u8>);
 /// impl Serve for Local {
-///     type Family = family::Dynamic;
 ///     fn descriptor(&self) -> HandlerDescriptor { unimplemented!() }
 ///     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply { unimplemented!() }
 /// }
@@ -66,19 +61,15 @@ pub type HandlerFuture<'a> = WasmBoxedFuture<'a, Reply>;
 ///
 /// ```compile_fail
 /// use std::cell::Cell;
-/// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor, family}};
+/// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor}};
 ///
 /// struct Local(Cell<u8>);
 /// impl Serve for Local {
-///     type Family = family::Dynamic;
 ///     fn descriptor(&self) -> HandlerDescriptor { unimplemented!() }
 ///     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply { unimplemented!() }
 /// }
 /// ```
 pub trait Serve: WasmCompatSend + WasmCompatSync {
-    /// The family this handler serves, or `Dynamic`.
-    type Family: crate::effect::Served;
-
     /// What this handler is: the family-keyed description a typed view
     /// checks at bind time and a scene serializes.
     fn descriptor(&self) -> HandlerDescriptor;
@@ -113,12 +104,21 @@ pub trait Serve: WasmCompatSend + WasmCompatSync {
         let _ = kind;
         Vec::new()
     }
+
+    /// Whether this handler validates incoming requests itself (for example an
+    /// effect-log replayer that reports a mismatched custom kind as a
+    /// [`ErrorKind::Divergence`]). When `true`, dispatchers forward custom
+    /// effects to it even when its descriptor does not advertise their kind;
+    /// `false` by default.
+    fn checks_requests(&self) -> bool {
+        false
+    }
 }
 
 /// Object-safe handler interface implemented for every [`Serve`].
 pub(crate) trait Handler: WasmCompatSend + WasmCompatSync {
     fn descriptor(&self) -> HandlerDescriptor;
-    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> HandlerFuture<'_>;
+    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply>;
     fn footprint(&self, kind: &EffectKind) -> Option<Touches>;
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption>;
 }
@@ -131,9 +131,8 @@ impl<T: Serve> Handler for T {
         Serve::descriptor(self)
     }
 
-    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> HandlerFuture<'_> {
+    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
         let observer = dispatch.observer.clone();
-        let folded = dispatch.folded.clone();
         let streaming = dispatch.is_stream();
         let level = Level::enter(&dispatch.serving);
         Box::pin(async move {
@@ -143,10 +142,10 @@ impl<T: Serve> Handler for T {
             // outermost: what the wrapper publishes once its inner handler
             // answered is part of the record.
             if !level.outermost() {
-                return reply.observed(streaming, None, None);
+                return reply.observed(streaming, None);
             }
             let seen = observer.and_then(|slot| lock(&slot).take());
-            reply.observed(streaming, seen, folded)
+            reply.observed(streaming, seen)
         })
     }
 
@@ -162,10 +161,12 @@ impl<T: Serve> Handler for T {
 /// A shared handler is a handler: `Arc<H>` forwards, so one handler can be
 /// registered under several keys.
 impl<H: Serve + ?Sized> Serve for Arc<H> {
-    type Family = H::Family;
-
     fn descriptor(&self) -> HandlerDescriptor {
         (**self).descriptor()
+    }
+
+    fn key(&self) -> HandlerKey {
+        (**self).key()
     }
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
@@ -178,6 +179,10 @@ impl<H: Serve + ?Sized> Serve for Arc<H> {
 
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
         (**self).check(kind)
+    }
+
+    fn checks_requests(&self) -> bool {
+        (**self).checks_requests()
     }
 }
 
@@ -211,6 +216,10 @@ pub struct ErasedHandler {
     inner: ErasedInner,
     /// The handler's [key](Serve::key), read once.
     key: HandlerKey,
+    /// Whether the handler [checks requests](Serve::checks_requests) itself.
+    checks_requests: bool,
+    /// The custom kind it is sent, cached lazily on first [`Self::serves_custom`] call.
+    custom: Arc<OnceLock<Option<Arc<str>>>>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -219,12 +228,51 @@ type ErasedInner = Arc<dyn Handler + Send + Sync>;
 type ErasedInner = Arc<dyn Handler>;
 
 impl ErasedHandler {
-    /// Erase `handler`.
-    pub fn new(handler: impl Serve + 'static) -> Self {
+    /// Erase `handler`. Reads only [`Serve::key`] and [`Serve::checks_requests`],
+    /// never building a descriptor at erasure; [`Self::serves_custom`] reads
+    /// the descriptor once, lazily, if needed.
+    pub fn new<H: Serve + 'static>(handler: H) -> Self {
+        let any: &dyn std::any::Any = &handler;
+        let erased = (any.downcast_ref::<Self>())
+            .or_else(|| any.downcast_ref::<Arc<Self>>().map(|shared| &**shared));
+        if let Some(erased) = erased {
+            return erased.clone();
+        }
         Self {
             key: handler.key(),
+            checks_requests: handler.checks_requests(),
+            custom: Arc::new(OnceLock::new()),
             inner: Arc::new(handler),
         }
+    }
+
+    /// `wrapper` around this handler: its key and custom kinds are this
+    /// handler's, so its descriptor is not read again.
+    fn wrapped(&self, wrapper: impl Serve + 'static) -> Self {
+        Self {
+            inner: Arc::new(wrapper),
+            key: self.key.clone(),
+            checks_requests: self.checks_requests,
+            custom: Arc::clone(&self.custom),
+        }
+    }
+
+    /// Whether this handler is sent a custom effect of `kind`: when its
+    /// descriptor advertises that kind, or when it
+    /// [checks requests](Serve::checks_requests) itself. A dispatcher
+    /// refuses any other custom effect as
+    /// [`ErrorKind::HandlerUnavailable`] without running the handler.
+    pub fn serves_custom(&self, kind: &str) -> bool {
+        if self.checks_requests {
+            return true;
+        }
+        let served = self
+            .custom
+            .get_or_init(|| match self.inner.descriptor().family {
+                FamilyDescriptor::Custom { kind } => Some(kind.into()),
+                _ => None,
+            });
+        served.as_deref() == Some(kind)
     }
 
     /// A handler that serves nothing: it is `descriptor`, and every effect
@@ -256,11 +304,11 @@ impl ErasedHandler {
         })
     }
 
-    /// Wrap this handler in a [`Layer`](super::Layer): `intercept` sees
-    /// every dispatch before this handler does and every answer after.
+    /// Wrap this handler in a layer: `intercept` sees every dispatch before
+    /// this handler does and every answer after.
     /// `handler.layered(a).layered(b)` calls `b.before` first and `a.after` first.
     pub fn layered(self, intercept: impl super::Intercept) -> Self {
-        Self::new(super::Layer::new(self, intercept))
+        self.wrapped(super::layer::Layer::new(self.clone(), intercept))
     }
 
     /// Rewrite this handler's completion streams: every item of each reply
@@ -277,15 +325,15 @@ impl ErasedHandler {
     /// it split reasoning out of this reply, comes back to the driver beside
     /// the reply and is recorded with it.
     ///
-    /// Unlike a [`Layer`](super::Layer), the rewrite is recorded: the
-    /// record of a dispatch is the reply the consumer receives, so a replay
-    /// of it does not rewrite twice.
+    /// Unlike a layered handler ([`ErasedHandler::layered`]), the rewrite is
+    /// recorded: the record of a dispatch is the reply the consumer receives,
+    /// so a replay of it does not rewrite twice.
     pub fn map_stream<M, F>(self, name: impl Into<String>, make: M) -> Self
     where
         M: Fn(Arc<crate::tool::PublishedContext>) -> F + WasmCompatSend + WasmCompatSync + 'static,
         F: FnMut(Relayed) -> Vec<Relayed> + WasmCompatSend + 'static,
     {
-        Self::new(super::map::MapStream::new(self, name.into(), make))
+        self.wrapped(super::map::MapStream::new(self.clone(), name.into(), make))
     }
 
     /// What the erased handler is.
@@ -299,7 +347,7 @@ impl ErasedHandler {
     }
 
     /// Serve one effect: the driver's call, straight to the boxed handler.
-    pub fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> HandlerFuture<'_> {
+    pub fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
         self.inner.handle(kind, dispatch)
     }
 
@@ -336,8 +384,6 @@ struct Unavailable {
 }
 
 impl Serve for Unavailable {
-    type Family = crate::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.descriptor.clone()
     }
@@ -350,12 +396,14 @@ impl Serve for Unavailable {
     }
 }
 
-/// Forwards serving to the wrapped handler; re-erasure adds another boxed future.
+/// Forwards serving to the wrapped handler; [`ErasedHandler::new`] clones instead of re-erasing.
 impl Serve for ErasedHandler {
-    type Family = crate::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.inner.descriptor()
+    }
+
+    fn key(&self) -> HandlerKey {
+        self.key.clone()
     }
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
@@ -369,90 +417,21 @@ impl Serve for ErasedHandler {
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
         self.inner.check(kind)
     }
+
+    fn checks_requests(&self) -> bool {
+        self.checks_requests
+    }
 }
 
-/// What an observer of one dispatch sees: its outcome and each streamed item.
-pub trait Observe: Send + Sync {
-    /// Provider witness associated with this dispatch, independently of recording.
-    fn adapter_context(&self) -> Option<crate::observe::AdapterContext> {
-        None
-    }
-
-    /// The completed handler response, or the fold of a streaming handler's
-    /// events. A resolved response retains content that has no stream block,
-    /// such as images emitted as unknown events.
-    fn outcome(&mut self, outcome: Result<Answered, ErrorReport>);
-    /// Whether streamed items are wanted verbatim, with the origin and
-    /// error items, beside each [`Self::event`].
-    fn keep_events(&self) -> bool;
-    /// One item pulled from the original handler stream, kept or not. This
-    /// is recording evidence, not acknowledgement that a consumer received
-    /// the item.
-    fn event(&mut self, item: &Item<StreamEvent>);
-    /// An error item in a kept stream.
-    fn stream_error(&mut self, _error: &ErrorReport) {}
-    /// Who a streamed reply is from, before its first item. Required, so a
-    /// recording observer cannot drop it: a replayed stream cut short needs
-    /// it to know its origin.
-    fn origin(&mut self, origin: &crate::message::Origin);
-    /// Observe one stream item together with its first folded outcome, if any.
-    /// Drivers that snapshot recording concurrently with cancellation can override
-    /// this operation to make the item and its answer one observation boundary.
-    fn stream_item(
-        &mut self,
-        item: &Result<Relayed, ErrorReport>,
-        outcome: Option<Result<Answered, ErrorReport>>,
-    ) {
-        match item {
-            Ok(Relayed::Item(item)) => self.event(item),
-            Ok(Relayed::Origin(origin)) if self.keep_events() => self.origin(origin),
-            Err(error) if self.keep_events() => self.stream_error(error),
-            _ => {}
-        }
-        if let Some(outcome) = outcome {
-            self.outcome(outcome);
-        }
-    }
-    /// The dispatch was decided before any handler served it, by the layer
-    /// named: the record it opened is forgotten.
-    fn discard(&mut self, layer: &str);
-    /// The layer named serves `kind` in place of the effect that began
-    /// (same family): the record's request is what the innermost handler
-    /// served.
-    fn patch(&mut self, kind: &EffectKind);
-}
-
-/// What a unary consumer, the record, or a layer's verdict takes from a
-/// stream: its outcome, the response the stream ends with or the first
-/// error item. The origin folded the response; the tap only watches for it.
-#[derive(Default)]
-pub struct StreamTap {
-    /// The tap yielded its outcome.
-    finished: bool,
-}
-
-impl StreamTap {
-    /// A new stream tap.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns the stream's outcome once: the response it ends with, or the
-    /// first error item. Every later call returns `None`.
-    pub fn observe(
-        &mut self,
-        item: &Result<Relayed, ErrorReport>,
-    ) -> Option<Result<Answered, ErrorReport>> {
-        if self.finished {
-            return None;
-        }
-        let outcome = match item {
-            Ok(Relayed::Origin(_) | Relayed::Item(_)) => None,
-            Ok(Relayed::Done(response)) => Some(Ok(Answered::Completion(Arc::clone(response)))),
-            Err(report) => Some(Err(report.clone())),
-        };
-        self.finished = outcome.is_some();
-        outcome
+/// Returns the terminal outcome carried by `item`, if any: the response the
+/// stream ends with, or an error item.
+pub(super) fn terminal_outcome(
+    item: &Result<Relayed, ErrorReport>,
+) -> Option<Result<Answered, ErrorReport>> {
+    match item {
+        Ok(Relayed::Origin(_) | Relayed::Item(_) | Relayed::Usage(_)) => None,
+        Ok(Relayed::Done(response)) => Some(Ok(Answered::Completion(Arc::clone(response)))),
+        Err(report) => Some(Err(report.clone())),
     }
 }
 
@@ -468,29 +447,17 @@ pub enum Reply {
     /// The completed unary answer or a setup error.
     Outcome(Result<Answered, ErrorReport>),
     /// Events, including any frames after the first terminal record.
-    Stream(StreamEvents),
+    Stream(WasmBoxedStream<'static, Result<Relayed, ErrorReport>>),
 }
 
 impl Reply {
     /// Fold a stream to its first outcome, or return the unary answer.
     pub async fn into_outcome(self) -> Result<Answered, ErrorReport> {
-        self.folded_outcome(None).await
-    }
-
-    pub(crate) async fn folded_outcome(
-        self,
-        folded: Option<Folded>,
-    ) -> Result<Answered, ErrorReport> {
         match self {
             Self::Outcome(outcome) => outcome,
             Self::Stream(mut stream) => {
-                let mut fold = StreamTap::new();
                 while let Some(item) = stream.next().await {
-                    let outcome = match &folded {
-                        Some(folded) => lock(folded).take(),
-                        None => fold.observe(&item),
-                    };
-                    if let Some(outcome) = outcome {
+                    if let Some(outcome) = terminal_outcome(&item) {
                         return outcome;
                     }
                 }
@@ -501,18 +468,16 @@ impl Reply {
 
     /// Convert a completion into its events, then the response;
     /// incompatible outcomes become errors.
-    pub fn into_stream(self) -> StreamEvents {
+    pub fn into_stream(self) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
         match self {
             Self::Stream(stream) => stream,
             Self::Outcome(outcome) => Box::pin(futures::stream::iter(match outcome {
                 Ok(Answered::Completion(response)) => {
-                    match crate::operation::completion::events_of(&response) {
-                        Ok(items) => std::iter::once(Ok(Relayed::Origin(response.origin.clone())))
-                            .chain(items.into_iter().map(|item| Ok(Relayed::Item(item))))
-                            .chain(std::iter::once(Ok(Relayed::Done(response))))
-                            .collect(),
-                        Err(error) => vec![Err(ErrorReport::from(&error))],
-                    }
+                    let items = crate::operation::completion::events_of(&response);
+                    std::iter::once(Ok(Relayed::Origin(response.origin.clone())))
+                        .chain(items.into_iter().map(|item| Ok(Relayed::Item(item))))
+                        .chain(std::iter::once(Ok(Relayed::Done(response))))
+                        .collect()
                 }
                 Ok(other) => vec![Err(wrong_stream_answer(&other))],
                 Err(report) => vec![Err(report)],
@@ -520,28 +485,21 @@ impl Reply {
         }
     }
 
-    fn observed(self, streaming: bool, mut seen: Option<Observed>, folded: Option<Folded>) -> Self {
+    fn observed(self, streaming: bool, mut seen: Option<Observed>) -> Self {
         if !streaming && let Self::Outcome(outcome) = self {
             if let Some(seen) = &mut seen {
                 seen.outcome(outcome.clone());
             }
             return Self::Outcome(outcome);
         }
-        if seen.is_none() && folded.is_none() {
+        let Some(mut seen) = seen else {
             return if streaming {
                 Self::Stream(self.into_stream())
             } else {
                 self
             };
-        }
-        let mut original = match &self {
-            Self::Outcome(Ok(Answered::Completion(response))) => {
-                Some(Ok(Answered::Completion(response.clone())))
-            }
-            _ => None,
         };
         let mut stream = self.into_stream();
-        let mut fold = StreamTap::new();
         let mut finished = false;
         Self::Stream(Box::pin(futures::stream::poll_fn(move |cx| {
             let item = match stream.as_mut().poll_next(cx) {
@@ -549,83 +507,36 @@ impl Reply {
                 Poll::Ready(item) => item,
             };
             if let Some(item) = &item {
-                let mut outcome = if finished { None } else { fold.observe(item) };
+                let outcome = if finished {
+                    None
+                } else {
+                    terminal_outcome(item)
+                };
                 finished |= outcome.is_some();
-                if let Some(seen) = &mut seen {
-                    // A unary answer made a stream is recorded as answered;
-                    // the fold's slot, when there is one, keeps the outcome.
-                    let recorded = match &outcome {
-                        None => None,
-                        Some(_) if matches!(item, Ok(Relayed::Done(_))) && original.is_some() => {
-                            original.take()
-                        }
-                        Some(_) if folded.is_none() => outcome.take(),
-                        Some(outcome) => Some(outcome.clone()),
-                    };
-                    if streaming {
-                        seen.item(item, recorded);
-                    } else if let Some(recorded) = recorded {
-                        seen.outcome(recorded);
-                    }
-                }
-                if let (Some(outcome), Some(folded)) = (outcome, &folded) {
-                    *lock(folded) = Some(outcome);
+                if streaming {
+                    seen.item(item, outcome);
+                } else if let Some(outcome) = outcome {
+                    seen.outcome(outcome);
                 }
             } else if !finished {
                 finished = true;
-                let outcome = Err(stream_truncated());
-                if let Some(seen) = &mut seen {
-                    seen.outcome(outcome.clone());
-                }
-                if let Some(folded) = &folded {
-                    *lock(folded) = Some(outcome);
-                }
+                seen.outcome(Err(stream_truncated()));
             }
             Poll::Ready(item)
         })))
     }
 }
 
-// A layer and the recorder at its immediate inner boundary use the same fold.
-// Each outer boundary gets its own slot: a verdict can change that view.
-pub(crate) type Folded = Arc<Mutex<Option<Result<Answered, ErrorReport>>>>;
-
-fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    value
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// An effect's identity, requested delivery mode, and driver-provided scopes.
 /// Reply transport and cancellation remain owned by the driver.
 pub struct Dispatch {
-    adapter_context: Option<crate::observe::AdapterContext>,
-    adapter_context_explicit: bool,
     id: EffectId,
     streaming: bool,
     scopes: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     observer: Option<Arc<Mutex<Option<Observed>>>>,
     /// How many handlers serve it now, one inside another: only the
-    /// outermost tells the observer and the fold, once it answered.
+    /// outermost tells the observer, once it answered.
     serving: Arc<AtomicUsize>,
-    /// The layer whose verdict replaced the answer the consumer receives,
-    /// once one did. Shared down the layer chain; a driver reads it after
-    /// the reply ([`Dispatch::replaced_by`]).
-    replaced_by: Arc<Mutex<Option<String>>>,
-    folded: Option<Folded>,
-}
-
-/// A layer's handle for attributing its verdict once its inner handler
-/// answered: [`Dispatch::attribution`].
-#[derive(Clone)]
-pub(crate) struct Attribution(Arc<Mutex<Option<String>>>);
-
-impl Attribution {
-    /// The layer named replaced the answer the consumer receives. The
-    /// outermost layer to say so is the one the consumer's answer is from.
-    pub(crate) fn replaced(&self, layer: &str) {
-        *lock(&self.0) = Some(layer.to_owned());
-    }
 }
 
 impl Dispatch {
@@ -634,23 +545,10 @@ impl Dispatch {
         Self {
             id,
             streaming,
-            adapter_context: None,
-            adapter_context_explicit: false,
             scopes: Vec::new(),
             observer: None,
             serving: Arc::default(),
-            replaced_by: Arc::new(Mutex::new(None)),
-            folded: None,
         }
-    }
-
-    /// The slot a layer's replacement verdict is named in: `None` until a
-    /// layer replaced the answer on its way out, then that layer's name.
-    /// The record keeps the handler's answer regardless; this says who the
-    /// consumer's answer is from. Shared with every inner dispatch, so a
-    /// driver reads it from the dispatch it built.
-    pub fn replaced_by(&self) -> Arc<Mutex<Option<String>>> {
-        self.replaced_by.clone()
     }
 
     /// The effect being served.
@@ -669,10 +567,11 @@ impl Dispatch {
         self
     }
 
-    /// Find a scope by its concrete type.
+    /// Find a scope by its concrete type: the one attached last.
     pub fn scope<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
         self.scopes
             .iter()
+            .rev()
             .find_map(|scope| Arc::downcast::<T>(scope.clone()).ok())
     }
 
@@ -681,103 +580,82 @@ impl Dispatch {
         self.scopes.clone()
     }
 
-    /// Observe the original handler answer independently of layer verdicts.
-    /// A handler that serves the dispatch through an inner one, passing it
-    /// on, is observed once it answered, with what it published by then;
-    /// a [`Layer`](super::Layer) hands the observer to the handler it wraps.
-    pub fn with_observer(mut self, observer: Box<dyn Observe>) -> Self {
-        if !self.adapter_context_explicit {
-            self.adapter_context = observer.adapter_context();
-        }
-        self.observer = Some(Arc::new(Mutex::new(Some(Observed {
-            observer,
-            told: false,
-        }))));
-        self
-    }
-
     /// This dispatch observed by `recorder` under its id, as a recording
     /// driver installs it after [`begin`](super::Recorder::begin): its
     /// outcome, stream, origin and layer decisions, and the tool output its
     /// handler publishes into a [`PublishedContext`](crate::tool::PublishedContext)
-    /// scope. Add the scopes first.
-    pub fn recorded_by(self, recorder: Arc<dyn super::Recorder + Send + Sync>) -> Self {
-        let observer = super::recorder::RecordingObserver {
+    /// scope, whatever a layer's verdict. Add the scopes first. A handler
+    /// that serves the dispatch through an inner one, passing it on, is
+    /// recorded once it answered, with what it published by then; a layered
+    /// handler ([`ErasedHandler::layered`]) hands the recorder to the handler
+    /// it wraps.
+    pub fn recorded_by(mut self, recorder: Arc<dyn super::Recorder + Send + Sync>) -> Self {
+        let published = self.scope::<crate::tool::PublishedContext>();
+        self.observer = Some(Arc::new(Mutex::new(Some(Observed {
             recorder,
             id: self.id,
-            published: self.scope::<crate::tool::PublishedContext>(),
+            published,
             streamed: false,
-        };
-        self.with_observer(Box::new(observer))
-    }
-
-    /// Supply provider context for this invocation independently of request data.
-    ///
-    /// Explicit context takes precedence over context supplied by an observer,
-    /// regardless of installation order, and survives forwarding through layers.
-    /// Reuse an operation context only for attempts of that same logical call.
-    pub fn with_adapter_context(mut self, context: crate::observe::AdapterContext) -> Self {
-        self.adapter_context = Some(context);
-        self.adapter_context_explicit = true;
+            told: false,
+        }))));
         self
-    }
-
-    /// Provider observation context forwarded across handler layers.
-    pub fn adapter_context(&self) -> Option<crate::observe::AdapterContext> {
-        self.adapter_context.clone()
     }
 
     pub(crate) fn patched(&mut self, kind: &EffectKind) {
         if let Some(slot) = &self.observer
             && let Some(seen) = lock(slot).as_mut()
         {
-            seen.observer.patch(kind);
+            seen.recorder.patch(seen.id, kind.clone());
         }
     }
 
-    pub(crate) fn discard(&mut self, layer: &str) {
+    /// A layer decided the dispatch before any handler saw it: the record
+    /// is dropped, since replay reruns the layers.
+    pub(crate) fn discard(&mut self) {
         if let Some(slot) = &self.observer
             && let Some(mut seen) = lock(slot).take()
         {
             seen.told = true;
-            seen.observer.discard(layer);
+            seen.recorder.discard(seen.id);
         }
     }
 
-    /// The handle a layer keeps to attribute its verdict once its inner
-    /// handler answered (the observer itself moves inward with
-    /// [`Self::inner`]).
-    pub(crate) fn attribution(&self) -> Attribution {
-        Attribution(self.replaced_by.clone())
-    }
-
-    pub(crate) fn inner(&mut self, folded: Option<Folded>) -> Self {
+    pub(crate) fn inner(&mut self) -> Self {
         let observer = self.observer.as_ref().and_then(|slot| lock(slot).take());
         Self {
             id: self.id,
             streaming: self.streaming,
-            adapter_context: self.adapter_context.clone(),
-            adapter_context_explicit: self.adapter_context_explicit,
             scopes: self.scopes.clone(),
             observer: observer.map(|seen| Arc::new(Mutex::new(Some(seen)))),
             serving: Arc::default(),
-            replaced_by: self.replaced_by.clone(),
-            folded,
         }
     }
 }
 
+/// The recorder of one dispatch, told its outcome once.
 struct Observed {
-    observer: Box<dyn Observe>,
+    recorder: Arc<dyn super::Recorder + Send + Sync>,
+    id: EffectId,
+    published: Option<Arc<crate::tool::PublishedContext>>,
+    /// Whether an item streamed yet.
+    streamed: bool,
     told: bool,
 }
 
 impl Observed {
+    /// The outcome, after the tool output the handler published, if any.
     fn outcome(&mut self, outcome: Result<Answered, ErrorReport>) {
-        if !self.told {
-            self.told = true;
-            self.observer.outcome(outcome);
+        if std::mem::replace(&mut self.told, true) {
+            return;
         }
+        if let Some(output) = self
+            .published
+            .as_ref()
+            .and_then(|published| published.result_context())
+        {
+            self.recorder.tool_output(self.id, output);
+        }
+        self.recorder.resolve(self.id, outcome);
     }
 
     fn item(
@@ -785,9 +663,22 @@ impl Observed {
         item: &Result<Relayed, ErrorReport>,
         outcome: Option<Result<Answered, ErrorReport>>,
     ) {
-        let outcome = outcome.filter(|_| !self.told);
-        self.told |= outcome.is_some();
-        self.observer.stream_item(item, outcome);
+        match item {
+            // Past the first, an item matters only to a recorder that keeps them.
+            Ok(Relayed::Item(item)) => {
+                if !std::mem::replace(&mut self.streamed, true) || self.recorder.keep_events() {
+                    self.recorder.event(self.id, item);
+                }
+            }
+            Ok(Relayed::Origin(origin)) if self.recorder.keep_events() => {
+                self.recorder.origin(self.id, origin);
+            }
+            Err(error) if self.recorder.keep_events() => self.recorder.stream_error(self.id, error),
+            _ => {}
+        }
+        if let Some(outcome) = outcome {
+            self.outcome(outcome);
+        }
     }
 }
 

@@ -44,8 +44,6 @@ fn custom() -> FamilyDescriptor {
 struct Notes;
 
 impl Serve for Notes {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         descriptor("notes", custom())
     }
@@ -73,8 +71,6 @@ impl Serve for Notes {
 struct Cut;
 
 impl Serve for Cut {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         descriptor(
             "cut",
@@ -141,6 +137,25 @@ async fn a_missing_key_answers_handler_unavailable_and_records_nothing() {
 }
 
 #[test]
+fn a_typed_handle_takes_its_family_from_the_handlers_descriptor() {
+    let handlers = Handlers::default();
+    handlers.register("notes", Notes).expect("a fresh key");
+    handlers.register("cut", Cut).expect("a fresh key");
+    let notes = HandlerKey::from("notes");
+    let cut = HandlerKey::from("cut");
+
+    assert!(handlers.handle::<CompletionRequest>(&cut).is_ok());
+    let refused = handlers
+        .handle::<CompletionRequest>(&notes)
+        .expect_err("a custom handler is no completion handler");
+    assert_eq!(refused.kind, ErrorKind::HandlerUnavailable);
+    let refused = handlers
+        .handle::<rig_core::effect::ToolCallRequest>(&cut)
+        .expect_err("a completion handler is no tool handler");
+    assert_eq!(refused.kind, ErrorKind::HandlerUnavailable);
+}
+
+#[test]
 fn a_registration_keeps_the_family_of_its_key() {
     let handlers = Handlers::default();
     handlers.register("notes", Notes).expect("a fresh key");
@@ -189,4 +204,126 @@ async fn dropping_a_dispatch_cancels_it_and_records_the_cancellation() {
         records.as_slice(),
         [record] if record.outcome.as_ref().err().map(|report| report.kind) == Some(ErrorKind::Cancelled)
     ));
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Note;
+
+impl rig_core::effect::CustomEffect for Note {
+    const KIND: &'static str = "test:note";
+    type Answer = serde_json::Value;
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Other;
+
+impl rig_core::effect::CustomEffect for Other {
+    const KIND: &'static str = "test:other";
+    type Answer = serde_json::Value;
+}
+
+#[test]
+fn a_key_read_from_a_log_is_checked_for_its_family_and_kind_at_bind() {
+    use rig_core::effect::Key;
+
+    let handlers = Handlers::default();
+    handlers.register("notes", Notes).expect("a fresh key");
+    let read = |json: &str| -> HandlerKey { serde_json::from_str(json).expect("a key") };
+
+    let note: Key<Note> = Key::new_unchecked(read("\"notes\""));
+    assert!(handlers.bind(&note).is_ok());
+
+    let other: Key<Other> = serde_json::from_str("\"notes\"").expect("a key");
+    let report = handlers.bind(&other).expect_err("another custom kind");
+    assert_eq!(report.kind, ErrorKind::HandlerUnavailable);
+    assert!(
+        report.message.contains("`test:note`, not `test:other`"),
+        "{}",
+        report.message
+    );
+
+    let model: Key<CompletionRequest> = serde_json::from_str("\"notes\"").expect("a key");
+    let report = handlers.bind(&model).expect_err("another family");
+    assert_eq!(report.kind, ErrorKind::HandlerUnavailable);
+    assert!(
+        report.message.contains("custom family, not completion"),
+        "{}",
+        report.message
+    );
+}
+
+/// Answers any effect with a custom answer, advertising its family, and
+/// counts its calls.
+struct Others(Arc<std::sync::atomic::AtomicUsize>, FamilyDescriptor);
+
+impl Serve for Others {
+    fn descriptor(&self) -> HandlerDescriptor {
+        descriptor("notes", self.1.clone())
+    }
+
+    async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Reply::Outcome(Ok(Answered::Custom {
+            payload: serde_json::Value::Null,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn custom_kind_is_checked_at_dispatch_lookup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let unavailable = |result: Result<serde_json::Value, rig_core::error::ErrorReport>| matches!(result, Err(report) if report.kind == ErrorKind::HandlerUnavailable);
+    let handlers = Handlers::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let key = HandlerKey::from("notes");
+    let other = FamilyDescriptor::Custom {
+        kind: "test:other".into(),
+    };
+    handlers.register("notes", Notes).expect("a fresh key");
+    let bound = handlers.handle::<Note>(&key).expect("serves test:note");
+    let bound = bound.clone();
+    let early = bound.dispatch(Note);
+
+    handlers
+        .register("notes", Others(calls.clone(), other.clone()))
+        .expect("the same family");
+    assert!(
+        unavailable(early.await),
+        "dispatched before replacement, looked up after"
+    );
+    assert!(unavailable(bound.dispatch(Note).await), "after replacement");
+
+    assert!(handlers.deregister(&key));
+    handlers
+        .register("notes", Others(calls.clone(), other))
+        .expect("a free key again");
+    assert!(
+        unavailable(bound.dispatch(Note).await),
+        "after re-registering"
+    );
+
+    assert!(handlers.deregister(&key));
+    handlers
+        .register(
+            "notes",
+            Others(calls.clone(), FamilyDescriptor::Retrieve {}),
+        )
+        .expect("a free key again");
+    assert!(
+        unavailable(bound.dispatch(Note).await),
+        "a handler of no custom kind"
+    );
+    let raw = handlers.dispatch(
+        &key,
+        EffectKind::Custom {
+            kind: Arc::from("test:note"),
+            payload: serde_json::Value::Null,
+        },
+    );
+    assert!(matches!(
+        raw.await,
+        Err(report) if report.kind == ErrorKind::HandlerUnavailable
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

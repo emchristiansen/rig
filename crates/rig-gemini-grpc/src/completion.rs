@@ -23,7 +23,6 @@ use futures::StreamExt;
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
-use rig_core::message;
 use rig_core::operation::Completion;
 use rig_core::providers::gemini::completion as rest;
 use rig_core::providers::gemini::streaming::document::GenerateContentResponse as Document;
@@ -69,7 +68,7 @@ impl Wire for GenerateContent {
     /// ([`rest_chunk`]) and read by the Gemini API's decoder.
     type Frame = GenerateContentChunk;
     type Event = GenerateContentChunk;
-    type Decoder<'id> = GenerateContentDecoder;
+    type Decoder = GenerateContentDecoder;
     type Reassembler = Document;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -95,75 +94,53 @@ impl Wire for GenerateContent {
         Ok(crate::rest::from_rest(serde_json::to_value(&body)?)?)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         GenerateContentDecoder::default()
     }
 }
 
-impl rig_core::completion::ReplayTarget for GenerateContent {
-    /// The GenerateContent mapping, for what the gRPC request declares.
-    fn map_options(
-        &self,
-        request: &CompletionRequest,
-        fields: rig_core::completion::options::OptionFields<'_>,
-    ) -> rig_core::completion::options::OptionMap {
-        let model = request.model.as_deref().unwrap_or(&self.model);
-        rest::generate_content_options(&self.facts, model, rest::Route::Grpc, fields)
-    }
+impl rest::GenerateContentWire for GenerateContent {
+    const ROUTE: rest::Route = rest::Route::Grpc;
 
-    fn facts(&self) -> Option<&rig_core::catalog::ModelFacts> {
-        Some(&self.facts)
-    }
-
-    fn api(&self) -> message::Api {
-        message::Api::from_static("gemini.generate_content")
-    }
-
-    fn provider(&self) -> &str {
+    fn provider_name(&self) -> &'static str {
         PROVIDER_NAME
     }
 
-    fn model(&self) -> &str {
+    fn wire_model(&self) -> &str {
         &self.model
     }
 
-    /// What the model reads, as on every GenerateContent wire.
-    fn accepts(&self, model: &str) -> rig_core::completion::Accepts {
-        rest::accepts(model)
+    fn wire_facts(&self) -> &rig_core::catalog::ModelFacts {
+        &self.facts
     }
 
-    /// The media the Gemini API takes, as on the REST wire.
-    fn encodes(&self, _model: &str, media: rig_core::completion::Media<'_>) -> bool {
-        rest::encodes(media, false)
-    }
-
-    fn normalize_tool_call_id(
+    /// The proto declares no `store` or `labels` and no
+    /// `HARM_CATEGORY_JAILBREAK`.
+    fn refused_fields(
         &self,
-        id: &str,
-        model: &str,
-        _source: Option<&message::Origin>,
-    ) -> String {
-        rest::normalize_tool_call_id(model, id)
-    }
-
-    /// Gemini takes system text only in `systemInstruction`: later system
-    /// messages fold into the leading one, as pi's `collapseSystemMessages`.
-    fn later_system(&self, _model: &str) -> rig_core::completion::LaterSystem {
-        rig_core::completion::LaterSystem::Leading
-    }
-
-    fn call_id_slot(&self) -> Option<&'static str> {
-        rest::CALL_ID_SLOT
-    }
-
-    fn blob_slots(&self) -> &'static [&'static str] {
-        rest::BLOB_SLOTS
-    }
-
-    /// Tools in `additional_params` or a cached content count, as on the
-    /// REST wire.
-    fn declares_tools(&self, request: &CompletionRequest) -> bool {
-        rest::declares_tools(self, request)
+        _request: &CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        let jailbreak = fields
+            .get("safetySettings")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|settings| {
+                settings.iter().any(|setting| {
+                    setting.get("category").and_then(serde_json::Value::as_str)
+                        == Some("HARM_CATEGORY_JAILBREAK")
+                })
+            });
+        [
+            ("store", "the Gemini gRPC request declares no `store`"),
+            ("labels", "the Gemini gRPC request declares no `labels`"),
+        ]
+        .into_iter()
+        .chain(jailbreak.then_some((
+            "safetySettings",
+            "the Gemini gRPC proto declares no HARM_CATEGORY_JAILBREAK",
+        )))
+        .map(|(field, reason)| (field, reason.to_owned()))
+        .collect()
     }
 }
 

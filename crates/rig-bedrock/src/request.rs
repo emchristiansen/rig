@@ -13,7 +13,7 @@ use rig_core::completion::options::{BaseInput, FinalBody, RawAt, request_params}
 use rig_core::completion::{CacheRetention, CompletionRequest, Message, Replay};
 use rig_core::error::EncodeError;
 use rig_core::message::{
-    AssistantContent, Document, DocumentData, DocumentMediaType, DocumentSourceKind, Image,
+    AssistantContent, DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind, Image,
     MimeType, ToolChoice, ToolResultContent, UserContent, Video,
 };
 use rig_core::providers::internal::wire_ids::WireIds;
@@ -132,13 +132,15 @@ fn base(
             }
         }
     }
-    // Bedrock rejects a cache point anywhere after a reasoning turn, even on
-    // the user's side, so that checkpoint is refused rather than skipped.
+    // A cache point after a reasoning turn, even on the user's side, goes
+    // only to a Claude model rig's shipped catalog lists. Any other model is
+    // refused it: Nova rejects one after a tool result, and the rest are
+    // unknown.
     if let Some(cache) = cache {
         let reasoning = blocks(&mut messages).any(|block| block.get("reasoningContent").is_some());
-        if reasoning {
+        if reasoning && !wire.listed_claude(model) {
             input.refuse_cache(
-                "Bedrock rejects a message cache checkpoint after a reasoning turn",
+                "this model is not known to take a message cache checkpoint after a reasoning turn",
             )?;
         } else if let Some(Value::Array(last)) =
             messages.last_mut().and_then(|last| last.get_mut("content"))
@@ -155,9 +157,14 @@ fn base(
         ),
         None => None,
     };
+    let max_tokens = request
+        .max_tokens
+        .map(i32::try_from)
+        .transpose()
+        .map_err(|_| EncodeError::request("Converse's maxTokens takes at most i32::MAX"))?;
     let inference = json!({
         "temperature": request.temperature.map(|temperature| f64::from(temperature as f32)),
-        "maxTokens": request.max_tokens.map(|max_tokens| max_tokens as i32),
+        "maxTokens": max_tokens,
     });
     let body = present(json!({
         "system": (!system.is_empty()).then_some(system),
@@ -357,19 +364,21 @@ fn source(data: &DocumentSourceKind) -> Result<(Value, Vec<u8>), EncodeError> {
     Ok((json!({ "bytes": BASE64_STANDARD.encode(&bytes) }), bytes))
 }
 
-/// A Converse media block of `data` in the format the MIME subtype of
-/// `mime` names, when Converse lists it.
+/// The format the MIME subtype of `mime` names, when Converse lists it.
+fn listed_format<'a>(mime: Option<&'a str>, listed: &[&str]) -> Result<&'a str, EncodeError> {
+    mime.and_then(|mime| mime.split_once('/'))
+        .map(|(_, format)| format)
+        .filter(|format| listed.contains(format))
+        .ok_or_else(|| EncodeError::request("Converse takes no media in this format"))
+}
+
+/// A Converse media block of `data` in the format [`listed_format`] picks.
 fn media(
     mime: Option<&str>,
     listed: &[&str],
     data: &DocumentSourceKind,
 ) -> Result<Value, EncodeError> {
-    let format = mime
-        .and_then(|mime| mime.split_once('/'))
-        .map(|(_, format)| format)
-        .filter(|format| listed.contains(format))
-        .ok_or_else(|| EncodeError::request("Converse takes no media in this format"))?;
-    Ok(json!({ "format": format, "source": source(data)?.0 }))
+    Ok(json!({ "format": listed_format(mime, listed)?, "source": source(data)?.0 }))
 }
 
 /// The Converse image block for `image`: PNG, JPEG, GIF or WEBP.
@@ -388,7 +397,7 @@ pub(crate) fn video(video: &Video) -> Result<Value, EncodeError> {
 /// not list is plain text. The name is the content's digest, so a request
 /// is byte-stable across turns and runs, which prompt-cache prefixes and
 /// recorded replays rely on.
-pub(crate) fn document(document: &Document) -> Result<Value, EncodeError> {
+pub(crate) fn document(document: &DocumentContent) -> Result<Value, EncodeError> {
     let mime = document
         .media_type
         .as_ref()
@@ -402,17 +411,14 @@ pub(crate) fn document(document: &Document) -> Result<Value, EncodeError> {
     let DocumentData::File(data) = &document.data else {
         return Err(EncodeError::request("a text document goes as text"));
     };
-    let mut block = media(mime, &["pdf", "html", "csv", "md", "txt"], data)?;
-    let (_, bytes) = source(data)?;
+    let format = listed_format(mime, &["pdf", "html", "csv", "md", "txt"])?;
+    let (source, bytes) = source(data)?;
     let digest: String = Sha256::digest(&bytes)
         .iter()
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    if let Value::Object(fields) = &mut block {
-        fields.insert("name".to_owned(), json!(format!("document-{digest}")));
-    }
-    Ok(block)
+    Ok(json!({ "format": format, "source": source, "name": format!("document-{digest}") }))
 }
 
 #[cfg(test)]

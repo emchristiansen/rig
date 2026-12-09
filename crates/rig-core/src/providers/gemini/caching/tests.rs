@@ -109,3 +109,879 @@ fn a_book_shows_its_policy_and_prefix() {
         "{shown}"
     );
 }
+
+/// Answers `cachedContents` creates with `cachedContents/cache-<n>`, extends
+/// with a 403 and every other request with a short reply, recording the cache
+/// each one read. A create waits for `.1`. A cache named in `.2` answers a
+/// read with 403.
+#[derive(Clone, Default)]
+struct CacheServer(
+    Arc<Mutex<(usize, Vec<Option<String>>)>>,
+    Arc<futures::lock::Mutex<()>>,
+    Arc<Mutex<HashSet<String>>>,
+);
+
+impl crate::driver::Transport<super::super::completion::GenerateContent> for CacheServer {
+    fn send(
+        &self,
+        payload: crate::wire::Encoded,
+        _: crate::driver::Exchange,
+    ) -> crate::driver::Opening<crate::wire::WireFrame> {
+        use crate::driver::{Opened, Opening};
+        use crate::error::ProviderError;
+        use crate::wire::WireFrame;
+
+        let refused =
+            |status| Opening::failed(ProviderError::from_http_response(status, "refused"));
+        let reply = |text: String| Opened::new(futures::stream::iter([Ok(WireFrame::Text(text))]));
+        let path = payload.request.uri().path();
+        if payload.request.method() == http::Method::PATCH {
+            return refused(http::StatusCode::FORBIDDEN);
+        }
+        if path.ends_with("/cachedContents") {
+            let (seen, gate) = (self.0.clone(), self.1.clone());
+            return Opening::new(async move {
+                drop(gate.lock().await);
+                let mut seen = crate::lock(&seen);
+                seen.0 += 1;
+                let cache = serde_json::json!({
+                    "name": format!("cachedContents/cache-{}", seen.0),
+                    "usageMetadata": {"totalTokenCount": 2048}
+                });
+                Ok(reply(cache.to_string()))
+            });
+        }
+        let body = crate::test_utils::json_body(&payload.request);
+        let read = body.get("cachedContent").and_then(|name| name.as_str());
+        let mut seen = crate::lock(&self.0);
+        seen.1.push(read.map(str::to_owned));
+        if read.is_some_and(|name| self.2.lock().expect("refused").contains(name)) {
+            let error = ProviderError::from_http_response(http::StatusCode::FORBIDDEN, "refused");
+            return Opening::ready(Opened::new(futures::stream::iter([Err(error)])));
+        }
+        Opening::ready(reply(
+            serde_json::json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "ok"}]},
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {"promptTokenCount": 2050, "candidatesTokenCount": 1}
+            })
+            .to_string(),
+        ))
+    }
+}
+
+/// Answers every `cachedContents` delete once `.1` is free, recording the
+/// names. While `.2` is set it answers 500.
+#[derive(Clone, Default)]
+struct DeleteServer(
+    Arc<Mutex<Vec<String>>>,
+    Arc<futures::lock::Mutex<()>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+impl crate::driver::Transport<super::super::cached_content::CachedContents> for DeleteServer {
+    fn send(
+        &self,
+        payload: crate::wire::Encoded,
+        _: crate::driver::Exchange,
+    ) -> crate::driver::Opening<crate::wire::WireFrame> {
+        let path = payload.request.uri().path().trim_start_matches("/v1beta/");
+        crate::lock(&self.0).push(path.to_owned());
+        let (gate, refused) = (self.1.clone(), self.2.clone());
+        crate::driver::Opening::new(async move {
+            drop(gate.lock().await);
+            if refused.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::error::ProviderError::from_http_response(
+                    http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "refused",
+                ));
+            }
+            Ok(crate::driver::Opened::new(futures::stream::iter([Ok(
+                crate::wire::WireFrame::Text("{}".to_owned()),
+            )])))
+        })
+    }
+}
+
+/// A shared-prefix cache that a later call read is replaced by the next call
+/// after it expires, and that call reads the replacement. One nobody read
+/// again is replaced only after a run of calls shows a read would pay, so no
+/// spacing of calls keeps making caches nobody reads. A cache that would not
+/// live to its line's next call is never made, and a request whose extend
+/// found its cache gone goes inline.
+#[tokio::test]
+async fn an_expired_shared_prefix_cache_is_replaced() {
+    use crate::completion::CompletionRequest;
+    use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let clock = Arc::new(AtomicU64::new(1000));
+    let clocked = |policy| {
+        let reading = clock.clone();
+        CacheBook::new(policy).with_clock(move || reading.load(Ordering::SeqCst))
+    };
+    let book = clocked(AutoCache::default());
+    let server = CacheServer::default();
+    let caching = |book: &CacheBook, server: &CacheServer| {
+        crate::driver::Model::new(
+            GenerateContent::new(GeminiConfig::new("test-key"), "gemini-2.5-flash"),
+            server.clone(),
+        )
+        .caching(book)
+    };
+    let model = caching(&book, &server);
+    let ask = |n: u64| CompletionRequest::new(format!("question {n}")).preamble("x".repeat(8192));
+
+    // The second conversation on the prefix shares it, so it is cached.
+    for n in 0..3 {
+        model.call(ask(n)).await.expect("the call answers");
+    }
+    clock.store(1000 + 3600, Ordering::SeqCst);
+    model.call(ask(3)).await.expect("the call answers");
+    clock.fetch_add(2 * MAX_TTL_SECS, Ordering::SeqCst);
+    for _ in 0..3 {
+        model.call(ask(3)).await.expect("the call answers");
+    }
+
+    assert_eq!(
+        crate::lock(&server.0).1,
+        [
+            None,
+            Some("cachedContents/cache-1".to_owned()),
+            Some("cachedContents/cache-1".to_owned()),
+            Some("cachedContents/cache-2".to_owned()),
+            None,
+            None,
+            Some("cachedContents/cache-3".to_owned())
+        ]
+    );
+
+    // Two questions taking turns raise a 5 second TTL to twice their gap,
+    // which still ends before each one's next call.
+    let short = clocked(AutoCache {
+        ttl: Duration::from_secs(EXPIRY_MARGIN_SECS),
+        ..AutoCache::default()
+    });
+    let server = CacheServer::default();
+    let model = caching(&short, &server);
+    for n in 0..8 {
+        model.call(ask(n % 2)).await.expect("the call answers");
+        clock.fetch_add(2, Ordering::SeqCst);
+    }
+    assert_eq!(*crate::lock(&server.0), (0, vec![None; 8]));
+
+    // A new conversation each TTL: every call is on a line of its own, and
+    // none would read what the one before it made.
+    let hourly = clocked(AutoCache::default());
+    let server = CacheServer::default();
+    let model = caching(&hourly, &server);
+    for n in 0..8 {
+        model.call(ask(n)).await.expect("the call answers");
+        clock.fetch_add(3600, Ordering::SeqCst);
+    }
+    assert_eq!(*crate::lock(&server.0), (0, vec![None; 8]));
+
+    // Two questions, then a pause past the TTL: the first pair's cache is
+    // read by no other request, so no later pair replaces it.
+    let bursts = clocked(AutoCache::default());
+    let server = CacheServer::default();
+    let model = caching(&bursts, &server);
+    for n in 0..16 {
+        model.call(ask(n)).await.expect("the call answers");
+        clock.fetch_add(if n % 2 == 0 { 1 } else { 3700 }, Ordering::SeqCst);
+    }
+    assert_eq!(server.0.lock().expect("seen").0, 1);
+
+    // Reading a cache close to expiry extends it first; the 403 means gone.
+    let extending = clocked(AutoCache::default());
+    let server = CacheServer::default();
+    let model = caching(&extending, &server);
+    for n in [0, 1] {
+        model.call(ask(n)).await.expect("the call answers");
+    }
+    clock.fetch_add(3000, Ordering::SeqCst);
+    model.call(ask(1)).await.expect("the call answers");
+    assert_eq!(
+        server.0.lock().expect("seen").1,
+        [None, Some("cachedContents/cache-1".to_owned()), None]
+    );
+    assert!(extending.leases().is_empty());
+
+    // A read the server refuses is resent inline, once.
+    let lost = clocked(AutoCache::default());
+    let server = CacheServer::default();
+    let model = caching(&lost, &server);
+    for n in [0, 1] {
+        model.call(ask(n)).await.expect("the call answers");
+    }
+    let name = "cachedContents/cache-1".to_owned();
+    server.2.lock().expect("refused").insert(name.clone());
+    model.call(ask(1)).await.expect("the call answers");
+    assert_eq!(
+        server.0.lock().expect("seen").1,
+        [None, Some(name.clone()), Some(name), None]
+    );
+
+    // A close waits for the create in flight and deletes its cache; the one
+    // queued behind it never makes one.
+    let closing = clocked(AutoCache::default());
+    let server = CacheServer::default();
+    let model = caching(&closing, &server);
+    model.call(ask(0)).await.expect("the call answers");
+    let held = server.1.lock().await;
+    let (mut first, mut second) = (Box::pin(model.call(ask(1))), Box::pin(model.call(ask(2))));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    let deletes = crate::driver::Model::new(
+        super::super::cached_content::CachedContents::new(GeminiConfig::new("test-key")),
+        DeleteServer::default(),
+    );
+    let mut closed = Box::pin(closing.close(&deletes));
+    assert!(futures::poll!(closed.as_mut()).is_pending());
+    drop(held);
+    first.await.expect("the call answers");
+    second.await.expect("the call answers");
+    closed.await;
+    assert_eq!(server.0.lock().expect("seen").0, 1);
+    assert_eq!(
+        *deletes.transport.0.lock().expect("deleted"),
+        ["cachedContents/cache-1"]
+    );
+    assert!(closing.leases().is_empty());
+
+    // A close gives up on a stuck create in time, and on a stuck or refused
+    // delete. Each cache stays the book's until a close confirms its delete.
+    let stuck = clocked(AutoCache::default());
+    let server = CacheServer::default();
+    let model = caching(&stuck, &server);
+    model.call(ask(0)).await.expect("the call answers");
+    let held = server.1.lock().await;
+    let mut landing = Box::pin(model.call(ask(1)));
+    assert!(futures::poll!(landing.as_mut()).is_pending());
+    stuck.close(&deletes).await;
+    drop(held);
+    landing.await.expect("the call answers");
+    assert_eq!(stuck.leases().len(), 1);
+    let held = deletes.transport.1.lock().await;
+    stuck.close(&deletes).await;
+    assert_eq!(stuck.leases().len(), 1);
+    drop(held);
+    deletes.transport.2.store(true, Ordering::SeqCst);
+    stuck.close(&deletes).await;
+    assert_eq!(stuck.leases().len(), 1);
+    deletes.transport.2.store(false, Ordering::SeqCst);
+    stuck.close(&deletes).await;
+    assert!(stuck.leases().is_empty());
+}
+
+/// A request extension a test puts on a request to find it again.
+#[derive(Clone)]
+struct Marker;
+
+/// Lets its [`CacheServer`] answer, keeping each request's HTTP version and
+/// whether it carried a [`Marker`]. With a `refusal`, a cache create fails
+/// while opening with that body under a 400. With `at_opening`, an error a
+/// reply would yield as its first frame fails the opening instead.
+#[derive(Clone, Default)]
+struct Phased {
+    server: CacheServer,
+    refusal: Option<&'static str>,
+    at_opening: bool,
+    seen: Arc<Mutex<Vec<(http::Version, bool)>>>,
+}
+
+impl Phased {
+    /// A caching model over this transport, two calls in: the second made
+    /// `cachedContents/cache-1`, unless creates are refused, and read it.
+    async fn warmed(
+        &self,
+        book: &CacheBook,
+    ) -> crate::driver::Model<
+        super::super::completion::GenerateContent,
+        crate::client::gemini_caching::Caching<Self>,
+    > {
+        use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
+
+        let wire = GenerateContent::new(GeminiConfig::new("test-key"), "gemini-2.5-flash");
+        let model = crate::driver::Model::new(wire, self.clone()).caching(book);
+        for n in [0, 1] {
+            model.call(ask(n)).await.expect("the call answers");
+        }
+        model
+    }
+}
+
+/// A question on a preamble long enough to cache.
+fn ask(n: u64) -> crate::completion::CompletionRequest {
+    crate::completion::CompletionRequest::new(format!("question {n}")).preamble("x".repeat(8192))
+}
+
+impl crate::driver::Transport<super::super::completion::GenerateContent> for Phased {
+    fn send(
+        &self,
+        payload: crate::wire::Encoded,
+        exchange: crate::driver::Exchange,
+    ) -> crate::driver::Opening<crate::wire::WireFrame> {
+        use crate::driver::Opening;
+        use crate::error::ProviderError;
+        use futures::StreamExt;
+
+        let request = &payload.request;
+        let marked = request.extensions().get::<Marker>().is_some();
+        crate::lock(&self.seen).push((request.version(), marked));
+        if let Some(body) = self.refusal
+            && request.uri().path().ends_with("/cachedContents")
+        {
+            let status = http::StatusCode::BAD_REQUEST;
+            return Opening::failed(ProviderError::from_http_response(status, body));
+        }
+        let opening = self.server.send(payload, exchange);
+        if !self.at_opening {
+            return opening;
+        }
+        Opening::new(async move {
+            let mut opened = opening.await?;
+            match opened.frames.next_frame().await {
+                Some(Err(error)) => Err(error),
+                first => Ok(opened.map_frames(|rest| futures::stream::iter(first).chain(rest))),
+            }
+        })
+    }
+}
+
+/// A cached read the server refuses with a 403 is resent inline, once, and
+/// its cache forgotten, whether the transport reports the 403 as the reply's
+/// first frame or while opening.
+#[tokio::test]
+async fn a_read_refused_while_opening_is_resent_inline() {
+    for at_opening in [false, true] {
+        let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+        let transport = Phased {
+            at_opening,
+            ..Phased::default()
+        };
+        let model = transport.warmed(&book).await;
+        let name = "cachedContents/cache-1".to_owned();
+        crate::lock(&transport.server.2).insert(name.clone());
+
+        model.call(ask(1)).await.expect("the call answers");
+
+        assert_eq!(
+            crate::lock(&transport.server.0).1,
+            [None, Some(name.clone()), Some(name), None],
+            "at opening: {at_opening}"
+        );
+        assert!(book.leases().is_empty(), "at opening: {at_opening}");
+    }
+}
+
+/// A refused create records the provider's own message, also when the
+/// transport reports the refusal while opening.
+#[tokio::test]
+async fn a_create_refused_while_opening_keeps_the_providers_message() {
+    let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    let transport = Phased {
+        refusal: Some(r#"{"error":{"code":400,"message":"the content is too small"}}"#),
+        ..Phased::default()
+    };
+    transport.warmed(&book).await;
+
+    let failures: Vec<_> = (book.events().into_iter())
+        .filter_map(|event| match event {
+            CacheEvent::CreateFailed {
+                status, message, ..
+            } => Some((status, message)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failures,
+        [(Some(400), "the content is too small".to_owned())]
+    );
+}
+
+/// A request that reads a cache differs from the encoded one in its body
+/// alone: it keeps the HTTP version and the request extensions.
+#[tokio::test]
+async fn a_cached_send_keeps_its_http_version_and_extensions() {
+    use crate::driver::{Exchange, Transport};
+    use crate::wire::{Mode, Wire};
+
+    let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    let transport = Phased::default();
+    let model = transport.warmed(&book).await;
+    let mut payload = model.wire.encode(ask(1), Mode::Unary).expect("encodes");
+    *payload.request.version_mut() = http::Version::HTTP_2;
+    payload.request.extensions_mut().insert(Marker);
+    let exchange = Exchange {
+        mode: Mode::Unary,
+        extensions: http::Extensions::new(),
+    };
+    let sent = model.transport.send(payload, exchange).await;
+
+    assert!(sent.is_ok());
+    assert_eq!(
+        crate::lock(&transport.server.0).1.last(),
+        Some(&Some("cachedContents/cache-1".to_owned()))
+    );
+    assert_eq!(
+        crate::lock(&transport.seen).last(),
+        Some(&(http::Version::HTTP_2, true))
+    );
+}
+
+/// A late 403, retire or extend for an old cache leaves the replacement
+/// that took its digest as it is. The old cache stays the book's to delete:
+/// it may still be alive on the server, so closing the book deletes it too.
+/// In any restore order the later expiry holds the digest, and a live cache
+/// takes over when the one held is lost.
+#[tokio::test]
+async fn a_late_callback_for_an_old_cache_spares_its_replacement() {
+    let old = Lease {
+        name: "cachedContents/old".to_owned(),
+        digest: "prefix".to_owned(),
+        covers: 0,
+        tokens: 2048,
+        expires_at: 999,
+        model: "gemini-2.5-flash".to_owned(),
+    };
+    let replacement = Lease {
+        name: "cachedContents/new".to_owned(),
+        expires_at: 4600,
+        ..old.clone()
+    };
+    let callbacks: [fn(&CacheBook, &Lease); 3] =
+        [CacheBook::lost, CacheBook::retired, |book, lease| {
+            book.extended(lease, 100);
+        }];
+    for callback in callbacks {
+        let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+        book.restore(vec![old.clone(), replacement.clone()]);
+        callback(&book, &old);
+        assert_eq!(book.report().live, std::slice::from_ref(&replacement));
+    }
+
+    let earlier = Lease {
+        name: "cachedContents/earlier".to_owned(),
+        expires_at: 4000,
+        ..old.clone()
+    };
+    let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    book.restore(vec![replacement.clone(), old.clone(), earlier.clone()]);
+    assert_eq!(book.report().live, std::slice::from_ref(&replacement));
+    book.extended(&earlier, 200);
+    book.lost(&replacement);
+    let extended = Lease {
+        expires_at: 1200,
+        ..earlier
+    };
+    assert_eq!(book.report().live, std::slice::from_ref(&extended));
+
+    let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    book.restore(vec![replacement.clone(), old.clone()]);
+    let server = DeleteServer::default();
+    let config = crate::providers::gemini::GeminiConfig::new("test-key");
+    book.close(&crate::driver::Model::new(
+        super::super::cached_content::CachedContents::new(config),
+        server.clone(),
+    ))
+    .await;
+    let mut deleted = server.0.lock().expect("deleted").clone();
+    deleted.sort_unstable();
+    assert_eq!(deleted, [replacement.name, old.name]);
+}
+
+/// A transport that keeps each request's URL and key header, then lets
+/// [`CacheServer`] answer it.
+#[derive(Clone, Default)]
+struct KeySpy(Arc<Mutex<Vec<(http::Uri, Option<String>)>>>, CacheServer);
+
+impl crate::driver::Transport<super::super::completion::GenerateContent> for KeySpy {
+    fn send(
+        &self,
+        payload: crate::wire::Encoded,
+        exchange: crate::driver::Exchange,
+    ) -> crate::driver::Opening<crate::wire::WireFrame> {
+        let header = payload
+            .request
+            .headers()
+            .get("x-goog-api-key")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        crate::lock(&self.0).push((payload.request.uri().clone(), header));
+        self.1.send(payload, exchange)
+    }
+}
+
+/// A URL ends up in proxy and server logs, traces and error messages, so the
+/// key travels only in the header: on every wire, and on the requests the
+/// caching transport builds itself.
+#[tokio::test]
+async fn no_gemini_wire_puts_the_key_in_its_url() {
+    use crate::completion::CompletionRequest;
+    use crate::providers::gemini::cached_content::{
+        CacheExpiry, CachedContentRequest, NewCachedContent,
+    };
+    use crate::providers::gemini::model_listing::Models;
+    use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
+    use crate::transcription::TranscriptionRequestBuilder;
+    use crate::wire::{Mode, Wire};
+
+    const KEY: &str = "not-a-real-gemini-key";
+    const MODEL: &str = "gemini-2.5-flash";
+    let check = |wire: &str, uri: &http::Uri, header: Option<&str>| {
+        assert!(
+            !uri.to_string().contains(KEY),
+            "{wire} put the key in its URL"
+        );
+        assert_eq!(header, Some(KEY), "{wire} sent no key header");
+    };
+    let gemini = GeminiConfig::new(KEY);
+    let completion = || CompletionRequest::new("probe");
+    let cached = gemini.cached_contents();
+    let cache = |request| cached.encode(request, Mode::Unary);
+    let name = || "cachedContents/abc".to_owned();
+    let mut encoded = vec![
+        (
+            "completion",
+            gemini.completion(MODEL).encode(completion(), Mode::Unary),
+        ),
+        (
+            "streaming completion",
+            gemini
+                .completion(MODEL)
+                .encode(completion(), Mode::Streaming),
+        ),
+        (
+            "interactions",
+            gemini.interactions(MODEL).encode(completion(), Mode::Unary),
+        ),
+        (
+            "embedding",
+            gemini
+                .embedding("gemini-embedding-001", None)
+                .encode(vec!["probe".to_owned()], Mode::Unary),
+        ),
+        (
+            "transcription",
+            gemini.transcription(MODEL).encode(
+                TranscriptionRequestBuilder::new(b"audio".to_vec()).build(),
+                Mode::Unary,
+            ),
+        ),
+        (
+            "cache create",
+            cache(CachedContentRequest::Create(
+                NewCachedContent::new(MODEL).content("corpus"),
+            )),
+        ),
+        ("cache get", cache(CachedContentRequest::Get(name()))),
+        (
+            "cache list",
+            cache(CachedContentRequest::List { page_token: None }),
+        ),
+        (
+            "cache update",
+            cache(CachedContentRequest::UpdateExpiry {
+                name: name(),
+                expiry: CacheExpiry::ttl(Duration::from_secs(60)),
+            }),
+        ),
+        ("cache delete", cache(CachedContentRequest::Delete(name()))),
+        (
+            "model listing",
+            Models {
+                provider: gemini.clone(),
+            }
+            .encode(None, Mode::Unary),
+        ),
+    ];
+    encoded.push((
+        "image generation",
+        gemini.image_generation(MODEL).encode(
+            crate::image_generation::ImageGenerationRequestBuilder::new("probe").build(),
+            Mode::Unary,
+        ),
+    ));
+    encoded.push(("credential check", gemini.verify().encode((), Mode::Unary)));
+    for (wire, encoded) in encoded {
+        let request = encoded.expect("the request encodes").request;
+        let header = request
+            .headers()
+            .get("x-goog-api-key")
+            .and_then(|value| value.to_str().ok());
+        check(wire, request.uri(), header);
+    }
+
+    // The second conversation on a prefix makes a cache, on a request the
+    // caching transport builds without a wire.
+    let spy = KeySpy::default();
+    let model = crate::driver::Model::new(GenerateContent::new(gemini, MODEL), spy.clone())
+        .caching(&CacheBook::new(AutoCache::default()));
+    for n in 0..2 {
+        let request = CompletionRequest::new(format!("question {n}")).preamble("x".repeat(8192));
+        model.call(request).await.expect("the call answers");
+    }
+    let sent = std::mem::take(&mut *crate::lock(&spy.0));
+    assert!(
+        sent.iter()
+            .any(|(uri, _)| uri.path().ends_with("/cachedContents")),
+        "no cache was made: {sent:?}"
+    );
+    for (uri, header) in &sent {
+        check("caching transport", uri, header.as_deref());
+    }
+}
+
+/// A restored lease whose name would retarget the delete or extend path is
+/// reported lost instead of held.
+#[test]
+fn restore_reports_a_lease_with_a_retargeting_name_lost() {
+    let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    let good = Lease {
+        name: "cachedContents/abc".to_owned(),
+        digest: "prefix".to_owned(),
+        covers: 0,
+        tokens: 2048,
+        expires_at: 4600,
+        model: "gemini-2.5-flash".to_owned(),
+    };
+    let bad: Vec<Lease> = ["cachedContents/../files/x", "files/x", "cachedContents/a?b"]
+        .into_iter()
+        .map(|name| Lease {
+            name: name.to_owned(),
+            digest: name.to_owned(),
+            ..good.clone()
+        })
+        .collect();
+    book.restore(bad.iter().cloned().chain([good.clone()]).collect());
+    assert_eq!(book.leases(), vec![good]);
+    let lost: Vec<String> = bad.into_iter().map(|lease| lease.name).collect();
+    assert_eq!(book.report().lost, lost);
+}
+
+const CAMEL_PREFIX: &[u8] = br#"{"contents":[{"parts":[{"text":"Hi"}],"role":"user"},{"parts":[{"text":"Yo"}],"role":"model"}],"generationConfig":{"temperature":0.0},"systemInstruction":{"parts":[{"text":"Be brief."}]},"tools":[{"functionDeclarations":[{"name":"read"}]}],"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}"#;
+const SNAKE_PREFIX: &[u8] = br#"{"contents":[{"parts":[{"text":"Hi"}],"role":"user"},{"parts":[{"text":"Yo"}],"role":"model"}],"generationConfig":{"temperature":0.0},"system_instruction":{"parts":[{"text":"Be brief."}]},"tools":[{"functionDeclarations":[{"name":"read"}]}],"tool_config":{"functionCallingConfig":{"mode":"AUTO"}}}"#;
+
+fn lease(name: &str, digest: &str, covers: usize, expires_at: u64) -> Lease {
+    Lease {
+        name: name.to_owned(),
+        digest: digest.to_owned(),
+        covers,
+        tokens: 4096,
+        expires_at,
+        model: "gemini-2.5-flash".to_owned(),
+    }
+}
+
+/// A prefix field in its proto spelling is the prefix its camelCase one is:
+/// it is hashed, moves to the cache under the camelCase key, and leaves the
+/// request that reads the cache.
+#[test]
+fn a_snake_case_prefix_field_is_the_prefix_its_camel_case_one_is() {
+    let camel = parse(CAMEL_PREFIX).expect("the body parses");
+    let snake = parse(SNAKE_PREFIX).expect("the body parses");
+    let model = "gemini-2.5-flash";
+    let unprefixed = parse(br#"{"contents":[{"parts":[{"text":"Hi"}],"role":"user"},{"parts":[{"text":"Yo"}],"role":"model"}],"generationConfig":{"temperature":0.0}}"#)
+        .expect("the body parses");
+    let digest = |parsed: &Parsed| digests(model, parsed).d;
+    assert_eq!(digest(&snake), digest(&camel));
+    assert_ne!(digest(&snake), digest(&unprefixed));
+    assert_eq!(digests(model, &snake).prefix, digests(model, &camel).prefix);
+
+    let body = |parsed: &Parsed| cache_body(model, parsed, 1, "rig", 300).expect("a cache body");
+    assert_eq!(body(&snake), body(&camel));
+    let cache = String::from_utf8(body(&snake)).expect("utf-8");
+    assert!(
+        cache.contains(r#""systemInstruction":{"parts":[{"text":"Be brief."}]}"#)
+            && cache.contains(r#""toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}"#)
+            && !cache.contains("system_instruction")
+            && !cache.contains("tool_config"),
+        "{cache}"
+    );
+
+    let held = lease("cachedContents/c", "d", 1, 4600);
+    let read = stripped(&snake, &held).expect("a stripped body");
+    assert_eq!(read, stripped(&camel, &held).expect("a stripped body"));
+    assert_eq!(
+        String::from_utf8(read).expect("utf-8"),
+        r#"{"cachedContent":"cachedContents/c","contents":[{"parts":[{"text":"Yo"}],"role":"model"}],"generationConfig":{"temperature":0.0}}"#
+    );
+}
+
+/// A `cached_content` handle marks the body cached as `cachedContent` does,
+/// and a null one of either spelling never goes beside the cache a request reads.
+#[test]
+fn a_snake_case_cache_handle_marks_the_body_cached() {
+    let explicit =
+        parse(br#"{"contents":[],"cached_content":"cachedContents/c"}"#).expect("the body parses");
+    assert!(explicit.has_cached_content);
+    let null = parse(br#"{"contents":[],"cached_content":null,"cachedContent":null}"#)
+        .expect("the body parses");
+    assert!(!null.has_cached_content);
+    let read = stripped(&null, &lease("cachedContents/c", "d", 0, 4600)).expect("a stripped body");
+    assert_eq!(
+        String::from_utf8(read).expect("utf-8"),
+        r#"{"cachedContent":"cachedContents/c","contents":[]}"#
+    );
+}
+
+/// A body that sets one prefix field in both spellings is not read: which
+/// one the provider takes is its to say, so the request goes as it is. A
+/// null spelling sets nothing.
+#[test]
+fn conflicting_prefix_spellings_are_not_cached() {
+    for body in [
+        r#"{"contents":[],"systemInstruction":{"parts":[{"text":"a"}]},"system_instruction":{"parts":[{"text":"b"}]}}"#,
+        r#"{"contents":[],"tool_config":{"functionCallingConfig":{"mode":"ANY"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}"#,
+    ] {
+        assert!(parse(body.as_bytes()).is_none(), "{body}");
+    }
+    let one = parse(
+        br#"{"contents":[],"systemInstruction":null,"system_instruction":{"parts":[{"text":"b"}]}}"#,
+    )
+    .expect("a null spelling sets nothing");
+    let alone = parse(br#"{"contents":[],"systemInstruction":{"parts":[{"text":"b"}]}}"#)
+        .expect("the body parses");
+    let model = "gemini-2.5-flash";
+    assert_eq!(digests(model, &one).d, digests(model, &alone).d);
+    assert!(one.rest.is_empty());
+}
+
+/// A conversation cache that is live but idle is retired, and the request
+/// reads the shorter live cache it also starts with, not nothing.
+#[test]
+fn an_idle_longest_cache_falls_back_to_a_shorter_live_one() {
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(1000));
+    let clock = now.clone();
+    let book = CacheBook::new(AutoCache::default())
+        .with_clock(move || clock.load(std::sync::atomic::Ordering::Relaxed));
+    let parsed = parse(CAMEL_PREFIX).expect("the body parses");
+    let model = "gemini-2.5-flash";
+    let digested = digests(model, &parsed);
+    let at = |k: usize| digested.d.get(k).expect("a digest").as_str();
+    let prefix = lease("cachedContents/prefix", at(0), 0, 100_000);
+    let conversation = lease("cachedContents/conversation", at(1), 1, 100_000);
+    book.restore(vec![prefix.clone(), conversation.clone()]);
+    assert_eq!(
+        book.plan(model, &digested, false).read,
+        Some(conversation.clone()),
+        "the longest live cache is read while it is not idle"
+    );
+    now.store(
+        1000 + MIN_IDLE_SECS + 1,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let plan = book.plan(model, &digested, false);
+    assert_eq!(plan.retire, vec![conversation]);
+    assert_eq!(plan.read, Some(prefix));
+}
+
+/// Restoring a checkpoint twice holds each of two caches on one digest once.
+#[test]
+fn restoring_a_checkpoint_twice_holds_each_cache_once() {
+    let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    let checkpoint = vec![
+        lease("cachedContents/a", "prefix", 0, 4600),
+        lease("cachedContents/b", "prefix", 0, 4600),
+    ];
+    book.restore(checkpoint.clone());
+    book.restore(checkpoint.clone());
+    assert_eq!(book.leases(), checkpoint);
+}
+
+/// No lease is live at the last second a clock can read.
+#[test]
+fn no_lease_is_live_at_the_end_of_time() {
+    let expired = lease("cachedContents/a", "prefix", 0, 4600);
+    assert!(!expired.live_at(u64::MAX));
+    assert!(!lease("cachedContents/b", "prefix", 0, u64::MAX).live_at(u64::MAX));
+    assert!(expired.live_at(1000));
+}
+
+/// A deadline past the last second a clock can read is planned for neither a
+/// create nor an extend, and recording one that succeeded anyway saturates.
+#[test]
+fn an_unrepresentable_deadline_is_neither_planned_nor_a_panic() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let model = "gemini-2.5-flash";
+    let conversation = |question: &str| {
+        let body = serde_json::json!({
+            "contents": [{"parts": [{"text": question}], "role": "user"}],
+            "systemInstruction": {"parts": [{"text": "x".repeat(8192)}]},
+        });
+        let parsed = parse(body.to_string().as_bytes()).expect("the body parses");
+        digests(model, &parsed)
+    };
+    // The second conversation on a prefix shares it, which plans its cache.
+    let planned = |start: u64| {
+        let book = CacheBook::new(AutoCache::default()).with_clock(move || start);
+        book.plan(model, &conversation("one"), false);
+        (book.plan(model, &conversation("two"), false), book)
+    };
+    let (plan, _) = planned(1000);
+    let create = plan.create.expect("a shared prefix is cached");
+    let (plan, book) = planned(u64::MAX - 10);
+    assert!(plan.create.is_none(), "no cache can outlive the clock");
+    let created = book.created(
+        &plan.line,
+        &create,
+        "cachedContents/a".to_owned(),
+        2048,
+        model,
+    );
+    assert_eq!(created.expires_at, u64::MAX);
+
+    // A cache about to expire before its line's next call is extended.
+    let now = Arc::new(AtomicU64::new(u64::MAX - 20));
+    let clock = now.clone();
+    let book =
+        CacheBook::new(AutoCache::default()).with_clock(move || clock.load(Ordering::Relaxed));
+    let digested = conversation("one");
+    let prefix = lease(
+        "cachedContents/prefix",
+        digested.d.first().expect("a digest"),
+        0,
+        u64::MAX - 1,
+    );
+    book.restore(vec![prefix.clone()]);
+    assert_eq!(
+        book.plan(model, &digested, false).read,
+        Some(prefix.clone())
+    );
+    now.store(u64::MAX - 10, Ordering::Relaxed);
+    let plan = book.plan(model, &digested, false);
+    assert_eq!(plan.read, Some(prefix.clone()));
+    assert!(plan.extend.is_none(), "no extension can outlive the clock");
+    assert!(book.extended(&prefix, 3600));
+    let mut updated = prefix;
+    updated.expires_at = u64::MAX;
+    assert_eq!(book.leases(), vec![updated]);
+
+    // A lease holding u64::MAX tokens plus a positive tail saturates without overflow.
+    let two_turn_body = serde_json::json!({
+        "contents": [
+            {"parts": [{"text": "a".repeat(2048)}], "role": "user"},
+            {"parts": [{"text": "two"}], "role": "user"}
+        ],
+        "systemInstruction": {"parts": [{"text": "x".repeat(8192)}]},
+    });
+    let two_turn = digests(
+        model,
+        &parse(two_turn_body.to_string().as_bytes()).expect("two-turn parses"),
+    );
+    let huge_book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    let mut huge = lease(
+        "cachedContents/huge",
+        two_turn.d.first().expect("a digest"),
+        0,
+        5000,
+    );
+    huge.tokens = u64::MAX;
+    huge_book.restore(vec![huge]);
+    let plan = huge_book.plan(model, &two_turn, false);
+    assert_eq!(plan.coverable, u64::MAX);
+}

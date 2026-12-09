@@ -1,12 +1,14 @@
 use bevy_ecs::entity_disabling::Disabled;
+use bevy_ecs::system::RunSystemOnce;
 use crossterm::event::KeyEventKind;
 
 use super::*;
-use crate::tests::{Delivered, key_events, press, type_text, typed, view_app};
+use crate::tests::{Delivered, data, key_events, press, type_text, typed, view_app, view_app_with};
 use crate::view::TuiView;
-use crate::{CompletionSource, Placement, TuiPanel};
+use crate::{CompletionSource, Placement, TuiPanel, TuiPlugin};
 use ratatui::layout::Constraint;
 use rig_harness::commands::{AppCommandsExt, CommandArgs};
+use rig_harness::prelude::*;
 
 /// What the test bindings heard: for each, whether it was a release.
 #[derive(Resource, Default)]
@@ -67,6 +69,78 @@ fn a_global_binding_shadows_the_inputs_and_a_taken_key_stays_until_disabled() {
     assert_eq!(heard_count(&app), 2);
 }
 
+/// The warnings the view shows.
+fn warnings(app: &App) -> Vec<String> {
+    let notices = app.world().resource::<crate::view::Notices>().numbered();
+    let warnings = notices.filter(|(_, notice)| notice.level == NoticeLevel::Warn);
+    warnings.map(|(_, notice)| notice.text.clone()).collect()
+}
+
+/// A plugin's binding of a taken key is refused with one warning in the
+/// view, naming both bindings, and its other keys still work. With nothing
+/// refused, or off the terminal view, nothing is said.
+#[test]
+fn a_refused_binding_is_told_once_and_the_plugins_other_keys_work() {
+    let plugin = |app: &mut App| {
+        app.init_resource::<Heard>();
+        app.add_key_binding(KeyBinding::new(KeyPress::ctrl('o'), "Open"), heard);
+        app.add_key_binding(KeyBinding::new(KeyPress::ctrl('o'), "Show output"), heard);
+        app.add_key_binding(KeyBinding::new(KeyPress::ctrl('g'), "Go"), heard);
+    };
+    let (mut app, _) = view_app_with(plugin);
+    app.update();
+    let told = warnings(&app);
+    assert_eq!(told.len(), 1, "{told:?}");
+    let warning = told.first().map_or("", String::as_str);
+    for named in ["`ctrl+o`", "Show output", "Open"] {
+        assert!(warning.contains(named), "{named} in {warning}");
+    }
+    press(&mut app, "ctrl+g");
+    assert_eq!(heard_count(&app), 1);
+
+    let (app, _) = view_app();
+    assert_eq!(warnings(&app), Vec::<String>::new());
+
+    // Another front, such as `--print`, adds no view, and is not told.
+    let mut printed = App::new();
+    printed
+        .insert_resource(Invoked::default())
+        .add_plugins((AgentPlugin, TuiPlugin));
+    plugin(&mut printed);
+    printed.finish();
+    // Only Startup, as a frame's `First` would swap its notices out of view.
+    assert!(printed.world_mut().try_run_schedule(Startup).is_ok());
+    let notices = printed.world().get_resource::<Messages<Notice>>();
+    assert!(notices.is_some(), "notices can be sent");
+    let mut notices = notices
+        .into_iter()
+        .flat_map(Messages::iter_current_update_messages);
+    assert!(!notices.any(|notice| notice.text.contains("`ctrl+o`")));
+}
+
+/// Across reloads the view shows one warning for each refusal of the
+/// build running, the copies the build before kept replaced. A build with
+/// none keeps the earlier warnings as they were.
+#[test]
+fn each_build_shows_one_warning_per_refusal_across_reloads() {
+    let session = rig_harness::rig_memory::MemoryStore::default();
+    // (refusals of the build, warnings it shows)
+    for (refusals, shown) in [(1, 1), (1, 1), (2, 2), (0, 2), (1, 1)] {
+        let (mut app, _) = view_app_with(|app| {
+            app.insert_resource(data(&session));
+            app.add_key_binding(KeyBinding::new(KeyPress::ctrl('o'), "Open"), heard);
+            for _ in 0..refusals {
+                app.add_key_binding(KeyBinding::new(KeyPress::ctrl('o'), "Show output"), heard);
+            }
+        });
+        app.update();
+        assert_eq!(warnings(&app).len(), shown, "{:?}", warnings(&app));
+        app.insert_resource(ExitReason::Reload);
+        let kept = app.world_mut().run_system_once(crate::view::keep_notices);
+        assert!(kept.is_ok());
+    }
+}
+
 #[test]
 fn a_binding_reads_and_edits_the_input_before_it_is_sent() {
     let (mut app, _) = view_app();
@@ -88,6 +162,31 @@ fn a_binding_reads_and_edits_the_input_before_it_is_sent() {
         app.world().resource::<Delivered>().0,
         ["Please. Review this: the parser"]
     );
+}
+
+/// A command bound to a key and refused, here because a turn runs, shows
+/// why and leaves the input as it was: the user typed none of it.
+#[test]
+fn a_key_bound_command_refused_shows_why_and_leaves_the_input() {
+    let (mut app, _) = view_app();
+    app.add_command(
+        "busy",
+        "Refuses while a turn runs",
+        |In(args): In<CommandArgs>, mut notices: MessageWriter<Notice>| {
+            notices.write(Notice::turn_running(args.agent));
+        },
+    )
+    .add_key_binding(
+        KeyBinding::new(KeyPress::alt('b'), "Busy"),
+        run_command("busy"),
+    );
+    press(&mut app, "alt+b");
+    assert_eq!(typed(&app), "");
+    let notices = app.world().resource::<crate::view::Notices>().numbered();
+    let errors: Vec<String> = (notices.filter(|(_, notice)| notice.level == NoticeLevel::Error))
+        .map(|(_, notice)| notice.text.clone())
+        .collect();
+    assert_eq!(errors, ["A turn is running; stop it first."]);
 }
 
 #[test]
@@ -167,9 +266,7 @@ fn a_plugins_binding_and_action_do_built_in_actions() {
     app.world_mut().spawn(models.candidate("a/two", ""));
     let selected = |app: &App| {
         let view = app.world().resource::<TuiView>();
-        view.completion
-            .as_ref()
-            .map(|completion| completion.selected)
+        view.completion.open().map(|completion| completion.selected)
     };
     // With a completion open, Down selects its next item.
     type_text(&mut app, "/model a/");
@@ -191,4 +288,82 @@ fn a_plugins_binding_and_action_do_built_in_actions() {
     crate::tests::push(&mut app, crate::KeyInput::Action(InputAction::LineStart));
     app.update();
     assert_eq!(crate::tests::input(&app).cursor(), 3);
+}
+
+#[test]
+fn an_empty_binding_is_refused_and_does_not_block_real_bindings() {
+    let (mut app, _) = view_app();
+    app.init_resource::<Heard>();
+    let panel = app
+        .world_mut()
+        .spawn(TuiPanel::new(Placement::Top(Constraint::Length(3))))
+        .id();
+    let scope = KeyScope::Panel(panel);
+    assert_eq!(
+        app.add_key_binding(KeyBinding::new([], "empty").in_scope(scope), heard),
+        None
+    );
+    assert!(
+        app.add_key_binding(
+            KeyBinding::new(KeyPress::ctrl('g'), "Go").in_scope(scope),
+            heard
+        )
+        .is_some()
+    );
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(panel);
+    press(&mut app, "ctrl+g");
+    assert_eq!(heard_count(&app), 1);
+}
+
+/// A key a picker takes ends a binding of several keys begun before the
+/// picker opened: its next key, pressed once the picker is closed, does
+/// not finish it.
+#[test]
+fn a_key_a_picker_takes_ends_a_sequence_begun_before_it() {
+    use rig_harness::pick::Picker;
+
+    let (mut app, _) = view_app();
+    app.init_resource::<Heard>();
+    let keys: Result<Keys, String> = "ctrl+x ctrl+e".parse();
+    let Ok(keys) = keys else {
+        return;
+    };
+    app.add_key_binding(KeyBinding::new(keys, "Edit in $EDITOR"), heard);
+    press(&mut app, "ctrl+x");
+    app.world_mut()
+        .spawn(Picker::new("Size").item("small", "").item("large", ""));
+    app.update();
+    press(&mut app, "down esc");
+    press(&mut app, "ctrl+e");
+    assert_eq!(heard_count(&app), 0);
+    press(&mut app, "ctrl+x ctrl+e");
+    assert_eq!(heard_count(&app), 1);
+}
+
+/// A paste a picker takes ends such a binding as its keys do.
+#[test]
+fn a_paste_a_picker_takes_ends_a_sequence_begun_before_it() {
+    use crossterm::event::Event;
+    use rig_harness::pick::Picker;
+
+    use crate::KeyInput;
+    use crate::tests::push;
+
+    let (mut app, _) = view_app();
+    app.init_resource::<Heard>();
+    let keys: Result<Keys, String> = "ctrl+x ctrl+e".parse();
+    let Ok(keys) = keys else {
+        return;
+    };
+    app.add_key_binding(KeyBinding::new(keys, "Edit in $EDITOR"), heard);
+    press(&mut app, "ctrl+x");
+    let sizes = Picker::new("Size").item("small", "").item("large", "");
+    let picker = app.world_mut().spawn(sizes).id();
+    app.update();
+    push(&mut app, KeyInput::Event(Event::Paste("lar".to_owned())));
+    app.update();
+    app.world_mut().entity_mut(picker).despawn();
+    app.update();
+    press(&mut app, "ctrl+e");
+    assert_eq!(heard_count(&app), 0);
 }

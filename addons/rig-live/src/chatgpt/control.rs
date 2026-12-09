@@ -2,15 +2,16 @@
 //! many session events and commands, so this is a session rather than a
 //! single request/response wire.
 
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+
+use futures::{SinkExt, StreamExt, future::poll_fn};
 
 use super::call::{CallId, LiveCalls};
 use super::{ClientEvent, ContextChannel, ServerEvent};
 use crate::support::error::CorruptFrame;
 use rig_core::error::ProviderError;
-use rig_core::ws_client::{
-    BoxedWebSocketConnection, ConnectOptions, Frame, WebSocketClientExt, WebSocketConnection,
-};
+use rig_core::ws_client::{ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt};
 
 /// How long the handshake may take unless the caller says otherwise.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -18,22 +19,49 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The control socket of one call: typed server events in, typed client
 /// events out.
 ///
-/// Reads and writes are sequential, as [`WebSocketConnection`] requires. A
+/// Reads and writes on this session are sequential. A
 /// read future dropped before it resolves loses no frame only when the
 /// backend's receive is cancel-safe, as `rig-tungstenite`'s is.
 pub struct ControlSocket {
-    connection: BoxedWebSocketConnection,
+    connection: Mutex<WebSocket>,
     call_id: CallId,
     close: CloseProgress,
 }
 
-/// Which steps of [`ControlSocket::close`] have completed. Each flag is set
-/// only after its step returned `Ok`, so an error or a dropped future leaves
-/// the step to be retried.
+/// Progress of one close frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CloseStep {
+    #[default]
+    Pending,
+    Flushing,
+    Done,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct CloseProgress {
-    session_close_sent: bool,
-    transport_closed: bool,
+    session: CloseStep,
+    transport: CloseStep,
+}
+
+impl CloseStep {
+    async fn send(&mut self, sink: &mut FrameSink, frame: Frame) -> Result<(), ProviderError> {
+        if *self == Self::Pending {
+            poll_fn(|cx| sink.as_mut().poll_ready(cx))
+                .await
+                .map_err(ProviderError::from_transport_error)?;
+            sink.as_mut()
+                .start_send(frame)
+                .map_err(ProviderError::from_transport_error)?;
+            *self = Self::Flushing;
+        }
+        if *self == Self::Flushing {
+            sink.flush()
+                .await
+                .map_err(ProviderError::from_transport_error)?;
+            *self = Self::Done;
+        }
+        Ok(())
+    }
 }
 
 impl LiveCalls {
@@ -78,12 +106,18 @@ impl LiveCalls {
 impl ControlSocket {
     /// A control socket over a connection the caller opened for `call_id`,
     /// for example with [`LiveCalls::control_request`].
-    pub fn from_connection(connection: BoxedWebSocketConnection, call_id: CallId) -> Self {
+    pub fn from_connection(connection: WebSocket, call_id: CallId) -> Self {
         Self {
-            connection,
+            connection: Mutex::new(connection),
             call_id,
             close: CloseProgress::default(),
         }
+    }
+
+    fn connection(&mut self) -> &mut WebSocket {
+        self.connection
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The call this socket controls.
@@ -99,9 +133,11 @@ impl ControlSocket {
     pub async fn next_event(&mut self) -> Result<Option<ServerEvent>, ControlError> {
         loop {
             let frame = self
-                .connection
-                .recv()
+                .connection()
+                .stream
+                .next()
                 .await
+                .transpose()
                 .map_err(ProviderError::from_transport_error)?;
             let text = match frame {
                 None | Some(Frame::Close(_)) => return Ok(None),
@@ -121,7 +157,8 @@ impl ControlSocket {
     /// Send one client event as a text frame.
     pub async fn send(&mut self, event: &ClientEvent) -> Result<(), ProviderError> {
         let text = serde_json::to_string(event)?;
-        self.connection
+        self.connection()
+            .sink
             .send(Frame::Text(text))
             .await
             .map_err(ProviderError::from_transport_error)
@@ -161,30 +198,21 @@ impl ControlSocket {
     ///
     /// The transport close is attempted even when sending `session.close`
     /// fails, and the first error is returned. Each step counts as done only
-    /// once it returns `Ok`, so a call that failed or was dropped part way
-    /// can be retried and repeats only the unfinished steps. Once the
+    /// once its frame flushes. A retry resumes an unfinished flush. Once the
     /// transport close has completed, further calls return `Ok(())` without
     /// sending anything, even if `session.close` was never delivered.
     pub async fn close(&mut self) -> Result<(), ProviderError> {
-        if self.close.transport_closed {
+        if self.close.transport == CloseStep::Done {
             return Ok(());
         }
-        let sent = if self.close.session_close_sent {
-            Ok(())
-        } else {
-            self.send(&ClientEvent::SessionClose).await
-        };
-        if sent.is_ok() {
-            self.close.session_close_sent = true;
-        }
-        let closed = self
+        let sink = &mut self
             .connection
-            .close(None)
-            .await
-            .map_err(ProviderError::from_transport_error);
-        if closed.is_ok() {
-            self.close.transport_closed = true;
-        }
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sink;
+        let text = serde_json::to_string(&ClientEvent::SessionClose)?;
+        let sent = self.close.session.send(sink, Frame::Text(text)).await;
+        let closed = self.close.transport.send(sink, Frame::Close(None)).await;
         sent.and(closed)
     }
 }
@@ -193,8 +221,8 @@ impl std::fmt::Debug for ControlSocket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ControlSocket")
             .field("call_id", &self.call_id)
-            .field("session_close_sent", &self.close.session_close_sent)
-            .field("transport_closed", &self.close.transport_closed)
+            .field("session_close", &self.close.session)
+            .field("transport_close", &self.close.transport)
             .finish_non_exhaustive()
     }
 }

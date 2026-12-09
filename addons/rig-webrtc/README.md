@@ -1,4 +1,4 @@
-# rig-webrtc
+# rig-live-webrtc
 
 The WebRTC peer for [Rig](https://crates.io/crates/rig)'s GPT-Live realtime calls over a ChatGPT subscription.
 
@@ -16,7 +16,7 @@ rig-core = "0.46"
 rig-live = { version = "0.46", features = ["websocket"] }
 rig-reqwest = "0.46"
 rig-tungstenite = "0.46"
-rig-webrtc = "0.46"
+rig-live-webrtc = "0.46"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -38,7 +38,7 @@ use rig_core::providers::chatgpt;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_live::chatgpt as realtime;
 use rig_live::support::{CallerIdentity, CodexIdentity};
-use rig_webrtc::{LivePeer, OpusPacket, PeerEvent};
+use rig_live_webrtc::{LivePeer, OpusPacket, PeerEvent};
 
 async fn call(
     identity: CallerIdentity,

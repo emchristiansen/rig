@@ -16,17 +16,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::completion::FinishReason;
+use crate::completion::{FinishReason, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::message::{CallId, DocumentRange, Source, SourceLocation, ToolName};
-use crate::observe::ObservedError;
+use crate::message::{DocumentRange, Source, SourceLocation, ToolName};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::set_fields;
 use crate::providers::internal::wire;
-use crate::wire::{
-    AdapterVerdict, Decoder, Flow, ObservationSink, Out, WireCitation, WireEvent, WireFrame,
-};
+use crate::wire::document::list;
+use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 
 /// Recognized Messages event tags; any other tag classifies as unknown.
 /// `message` is the whole message a unary reply is.
@@ -112,21 +110,31 @@ impl Counts {
 
     /// Rig's usage: its input is `input_tokens` plus the cache reads and
     /// writes counted beside it, its output `output_tokens` (thinking
-    /// included), and its total their sum when both are known.
-    fn usage(&self) -> crate::completion::Usage {
-        let input = self.input.map(|uncached| {
-            uncached + self.cache_read.unwrap_or(0) + self.cache_creation.unwrap_or(0)
-        });
-        crate::completion::Usage {
+    /// included), and its total their sum when both are known; an error
+    /// when a sum overflows.
+    fn usage(&self) -> Result<crate::completion::Usage, ProviderError> {
+        let (read, written) = (
+            self.cache_read.unwrap_or(0),
+            self.cache_creation.unwrap_or(0),
+        );
+        let input = self
+            .input
+            .map(|uncached| token_sum([uncached, read, written]))
+            .transpose()?;
+        let total = input
+            .zip(self.output)
+            .map(|(input, output)| token_sum([input, output]))
+            .transpose()?;
+        Ok(crate::completion::Usage {
             input_tokens: input,
             output_tokens: self.output,
             cached_input_tokens: self.cache_read,
             cache_creation_input_tokens: self.cache_creation,
             reasoning_tokens: self.thinking,
-            total_tokens: input.zip(self.output).map(|(input, output)| input + output),
+            total_tokens: total,
             tool_use_prompt_tokens: None,
-            cost: None,
-        }
+            ..Default::default()
+        })
     }
 
     /// What the cache writes cost at `pricing` by their TTL split:
@@ -188,25 +196,24 @@ fn finish_of(reason: &str, details: Option<&Value>) -> (Option<FinishReason>, Op
 fn citation_of(citation: &Value) -> Option<WireCitation> {
     let number = |key: &str| citation.u64(key).and_then(|n| u32::try_from(n).ok());
     let range = |start: &str, end: &str| Some(number(start)?..number(end)?);
+    let document = |within| SourceLocation::Document {
+        index: number("document_index"),
+        id: citation.str("file_id").map(str::to_owned),
+        within,
+    };
     let location = match citation.str("type")? {
-        "char_location" => SourceLocation::Document {
-            index: number("document_index"),
-            id: citation.str("file_id").map(str::to_owned),
-            within: citation
+        "char_location" => document(
+            citation
                 .u64("start_char_index")
                 .zip(citation.u64("end_char_index"))
                 .map(|(start, end)| DocumentRange::Chars(start..end)),
-        },
-        "page_location" => SourceLocation::Document {
-            index: number("document_index"),
-            id: citation.str("file_id").map(str::to_owned),
-            within: range("start_page_number", "end_page_number").map(DocumentRange::Pages),
-        },
-        "content_block_location" => SourceLocation::Document {
-            index: number("document_index"),
-            id: citation.str("file_id").map(str::to_owned),
-            within: range("start_block_index", "end_block_index").map(DocumentRange::Blocks),
-        },
+        ),
+        "page_location" => {
+            document(range("start_page_number", "end_page_number").map(DocumentRange::Pages))
+        }
+        "content_block_location" => {
+            document(range("start_block_index", "end_block_index").map(DocumentRange::Blocks))
+        }
         "search_result_location" => SourceLocation::SearchResult {
             index: number("search_result_index")?,
             source: citation.str("source")?.to_owned(),
@@ -240,31 +247,57 @@ enum Kind {
     Opaque,
 }
 
-/// Only a repeated envelope establishes replay context. Compare complete
-/// starts because a gateway may reuse both wire indexes and tool ids.
-fn replayed_start(
-    previous: &[Map<String, Value>],
-    block: &Map<String, Value>,
+/// What a reconnecting gateway replays of a reply under way, tracked alike
+/// by the decoder and the reassembler. Only a repeated envelope establishes
+/// replay context; a start equal to one already taken at its index is then
+/// a replay, skipped with its deltas until its stop.
+#[derive(Debug, Default)]
+struct Replays {
+    /// Every accepted start at each wire index. Complete starts are compared
+    /// because a gateway may reuse both wire indexes and tool ids.
+    started: BTreeMap<usize, Vec<Map<String, Value>>>,
     reconnecting: bool,
-) -> bool {
-    reconnecting && previous.contains(block)
+    /// Closed blocks a reconnecting gateway is replaying.
+    replayed: BTreeSet<usize>,
+    message_started: bool,
+}
+
+impl Replays {
+    /// Note a `message_start` that has a message body. Whether it is the
+    /// first, the envelope that owns the reply metadata.
+    fn message_start(&mut self) -> bool {
+        self.reconnecting |= self.message_started;
+        !std::mem::replace(&mut self.message_started, true)
+    }
+
+    /// Whether `block`, started at an `index` with no block open, is a new
+    /// block to take rather than a replay to skip.
+    fn takes(&mut self, index: usize, block: &Map<String, Value>) -> bool {
+        let previous = self.started.get(&index);
+        if self.reconnecting && previous.is_some_and(|previous| previous.contains(block)) {
+            self.replayed.insert(index);
+            return false;
+        }
+        self.accept(index, block);
+        true
+    }
+
+    /// Note `block` as a start taken at `index`, which ends replay context.
+    fn accept(&mut self, index: usize, block: &Map<String, Value>) {
+        self.replayed.remove(&index);
+        self.reconnecting = false;
+        self.started.entry(index).or_default().push(block.clone());
+    }
 }
 
 /// Decodes Messages replies, a whole message or a stream of events.
 /// `content_block_stop` states a block complete; a stop reason states every
 /// block still open complete, but a call whose input is not yet JSON.
-/// [`Default`] decodes Anthropic's own dialect.
 #[derive(Debug)]
 pub struct MessagesDecoder {
     /// Each open block's kind and the input JSON streamed to it.
     open: BTreeMap<usize, (Kind, String)>,
-    /// Every accepted start at each wire index, for identifying reconnect replays.
-    started: BTreeMap<usize, Vec<Map<String, Value>>>,
-    reconnecting: bool,
-    /// Closed blocks replayed by a reconnecting gateway.
-    replayed: BTreeSet<usize>,
-    /// The first valid envelope owns the reply metadata.
-    message_started: bool,
+    replays: Replays,
     /// Whether a block other than a leading `fallback` marker opened.
     opened: bool,
     /// Whether the dialect takes thinking back without a signature.
@@ -280,21 +313,12 @@ pub struct MessagesDecoder {
     container: Option<Value>,
 }
 
-impl Default for MessagesDecoder {
-    fn default() -> Self {
-        Self::new(super::wire::Quirks::anthropic())
-    }
-}
-
 impl MessagesDecoder {
     /// A fresh decoder for one reply on a dialect with `quirks`.
     pub fn new(quirks: super::wire::Quirks) -> Self {
         Self {
             open: BTreeMap::new(),
-            started: BTreeMap::new(),
-            reconnecting: false,
-            replayed: BTreeSet::new(),
-            message_started: false,
+            replays: Replays::default(),
             opened: false,
             unsigned_thinking: quirks.unsigned_thinking,
             cache_ttl_pricing: quirks.cache_ttl_pricing,
@@ -312,20 +336,9 @@ impl MessagesDecoder {
         block: Map<String, Value>,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        if self.open.contains_key(&index) {
+        if self.open.contains_key(&index) || !self.replays.takes(index, &block) {
             return Ok(());
         }
-        if self
-            .started
-            .get(&index)
-            .is_some_and(|previous| replayed_start(previous, &block, self.reconnecting))
-        {
-            self.replayed.insert(index);
-            return Ok(());
-        }
-        self.replayed.remove(&index);
-        self.reconnecting = false;
-        self.started.entry(index).or_default().push(block.clone());
         let block = Value::Object(block);
         let kind = block.str("type").unwrap_or_default();
         // A leading `fallback` names the model that took over; one after
@@ -354,7 +367,7 @@ impl MessagesDecoder {
                 let input = block.get("input").cloned().unwrap_or_default();
                 match ToolName::new(block.str("name").unwrap_or_default()) {
                     Ok(name) => {
-                        let id = CallId::from_wire(&id);
+                        let id = out.call_id(&id);
                         out.open(index, Block::Call { id, name }, block)?;
                     }
                     // A nameless call: the writer drops it with a warning.
@@ -399,7 +412,7 @@ impl MessagesDecoder {
         delta: &Map<String, Value>,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        if self.replayed.contains(&index) {
+        if self.replays.replayed.contains(&index) {
             return Ok(());
         }
         let kind = delta
@@ -414,7 +427,7 @@ impl MessagesDecoder {
         };
         // A gateway that skips `content_block_start` still streams the
         // block's text, so the first delta opens it.
-        if !self.started.contains_key(&index) {
+        if !self.replays.started.contains_key(&index) {
             let opened = match kind {
                 "text_delta" => Some(json!({"type": "text", "text": ""})),
                 "thinking_delta" => Some(json!({"type": "thinking", "thinking": ""})),
@@ -445,13 +458,8 @@ impl MessagesDecoder {
                 let citation = delta.get("citation").cloned().unwrap_or_default();
                 let cited = citation_of(&citation);
                 out.edit(index, |item| {
-                    if let Some(item) = item.as_object_mut() {
-                        match item.get_mut("citations") {
-                            Some(Value::Array(citations)) => citations.push(citation),
-                            _ => {
-                                item.insert("citations".to_owned(), Value::Array(vec![citation]));
-                            }
-                        }
+                    if let Some(citations) = list(item, "citations") {
+                        citations.push(citation);
                     }
                 })?;
                 if let Some(cited) = cited {
@@ -475,7 +483,7 @@ impl MessagesDecoder {
     /// object `input`, set from what streamed. A hosted item whose input is
     /// not an object never completed.
     fn stop(&mut self, index: usize, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-        if self.replayed.remove(&index) {
+        if self.replays.replayed.remove(&index) {
             return Ok(());
         }
         let Some((kind, json)) = self.open.remove(&index) else {
@@ -544,9 +552,10 @@ impl MessagesDecoder {
     }
 
     /// End the reply with Anthropic's terminal record. Every block still
-    /// open is complete, but a call whose input is not JSON yet: the end of
-    /// the reply closes it unfinished. The container the reply ran in is a
-    /// last opaque block.
+    /// open is complete, but a call whose input is not JSON yet, and any
+    /// call of a reply the output limit cut, whose `content_block_stop`
+    /// never came: the end of the reply closes it unfinished. The container
+    /// the reply ran in is a last opaque block.
     fn end(
         &mut self,
         usage: &Counts,
@@ -554,13 +563,17 @@ impl MessagesDecoder {
         details: Option<&Value>,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
+        let (reason, error) = stop_reason.map_or((None, None), |reason| finish_of(reason, details));
+        let cut = reason.as_ref().is_some_and(FinishReason::truncated_output);
         let open: Vec<usize> = self
             .open
             .iter()
             .filter(|(_, (kind, json))| {
                 *kind != Kind::Call
-                    || json.is_empty()
-                    || crate::json_utils::parse_tool_arguments(json).is_ok_and(|v| v.is_object())
+                    || !cut
+                        && (json.is_empty()
+                            || crate::json_utils::parse_tool_arguments(json)
+                                .is_ok_and(|v| v.is_object()))
             })
             .map(|(index, _)| *index)
             .collect();
@@ -572,8 +585,7 @@ impl MessagesDecoder {
             let item = json!({ "type": "container", "container": container });
             out.whole(index, Block::Opaque { replay: true }, item, "")?;
         }
-        let (reason, error) = stop_reason.map_or((None, None), |reason| finish_of(reason, details));
-        let mut counted = usage.usage();
+        let mut counted = usage.usage()?;
         if self.cache_ttl_pricing {
             counted.cost = out
                 .catalog_pricing(self.response_model.as_deref())
@@ -587,7 +599,7 @@ impl MessagesDecoder {
             reason,
             response_id: self.message_id.clone(),
             model: self.response_model.clone(),
-            error,
+            error: error.map(Into::into),
         }))
     }
 
@@ -625,23 +637,32 @@ impl MessagesDecoder {
         )
     }
 
-    /// A `message_delta`'s counters, falling back to the running ones for
-    /// those it omits.
+    /// Reports the running counters as the usage so far.
+    fn report(&self, out: &mut Out<'_, Completion>) {
+        if let Ok(usage) = self.start.usage() {
+            out.usage(usage);
+        }
+    }
+
+    /// A `message_delta`'s counters, falling back to `message_start` for
+    /// input/cache counts and to earlier `message_delta` frames for any
+    /// counter it omits (including output and thinking).
     fn terminal(&self, usage: Option<&Value>) -> Counts {
         let (terminal, start) = (Counts::of(usage), self.start.clone());
         Counts {
             // Zero-as-missing is a gateway heuristic for the input count
-            // only, not a rule for cache counts.
+            // only; explicit zeros on output, thinking, and cache counts stand.
             input: terminal.input.filter(|tokens| *tokens > 0).or(start.input),
+            output: terminal.output.or(start.output),
             cache_read: terminal.cache_read.or(start.cache_read),
             cache_creation: terminal.cache_creation.or(start.cache_creation),
             cache_creation_split: terminal.cache_creation_split.or(start.cache_creation_split),
-            ..terminal
+            thinking: terminal.thinking.or(start.thinking),
         }
     }
 }
 
-impl<'id> Decoder<'id, Completion> for MessagesDecoder {
+impl Decoder<Completion> for MessagesDecoder {
     type Event = MessagesEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<MessagesEvent> {
@@ -659,22 +680,23 @@ impl<'id> Decoder<'id, Completion> for MessagesDecoder {
     fn decode(
         &mut self,
         event: MessagesEvent,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event.kind() {
             "message" => return self.whole(event.fields, out),
             // A `message_start` without a message body (a Bedrock-compatible
             // gateway sends one) is a no-op.
             "message_start" => {
-                if self.message_started && event.fields.get("message").is_some_and(Value::is_object)
+                if let Some(message) = event.fields.get("message").filter(|m| m.is_object())
+                    && self.replays.message_start()
                 {
-                    self.reconnecting = true;
-                }
-                if !self.message_started
-                    && let Some(message) = event.fields.get("message").filter(|m| m.is_object())
-                {
-                    self.message_started = true;
                     self.metadata(message);
+                    self.report(&mut out);
+                    // `message_start` carries placeholder output/thinking
+                    // counts (often 0 or 1); only later `message_delta`
+                    // frames report real output/thinking totals.
+                    self.start.output = None;
+                    self.start.thinking = None;
                 }
             }
             "content_block_start" => {
@@ -695,6 +717,7 @@ impl<'id> Decoder<'id, Completion> for MessagesDecoder {
                 let Some(reason) = delta.and_then(|delta| delta.str("stop_reason")) else {
                     if let Some(usage) = event.fields.get("usage") {
                         self.start = self.terminal(Some(usage));
+                        self.report(&mut out);
                     }
                     return Ok(Flow::More);
                 };
@@ -714,36 +737,6 @@ impl<'id> Decoder<'id, Completion> for MessagesDecoder {
             _ => {}
         }
         Ok(Flow::More)
-    }
-}
-
-impl MessagesDecoder {
-    /// Messages metadata projected before normalization can discard it: the
-    /// stop reason, the model, the message id and any error envelope, on the
-    /// unary reply and on the stream's `message_start`, `message_delta` and
-    /// `error` events.
-    pub(crate) fn project(payload: &[u8], sink: &mut ObservationSink<'_>) {
-        let Ok(payload) = serde_json::from_slice::<Value>(payload) else {
-            return;
-        };
-        let fields = payload
-            .get("message")
-            .filter(|m| m.is_object())
-            .unwrap_or(&payload);
-        let stop_reason = fields
-            .str("stop_reason")
-            .or_else(|| payload.at("/delta/stop_reason").and_then(Value::as_str));
-        let verdict = AdapterVerdict {
-            finish_reason: stop_reason.map(|reason| sink.scrub(reason)),
-            block_reason: None,
-            detail: None,
-            model: fields.str("model").map(|model| sink.scrub(model)),
-        };
-        let response_id = fields.str("id").map(|id| sink.scrub(id));
-        sink.provider(verdict, response_id);
-        if let Some(error) = ObservedError::of(&payload) {
-            error.emit(sink);
-        }
     }
 }
 

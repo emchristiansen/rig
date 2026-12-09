@@ -149,7 +149,7 @@ impl<'ast> Visit<'ast> for WireFinder {
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-        let Some((_, trait_path, _)) = &item.trait_ else {
+        let Some((trait_path, _)) = &item.trait_ else {
             return;
         };
         match last(trait_path).as_deref() {
@@ -485,6 +485,22 @@ impl<'ast> Visit<'ast> for Guard<'_> {
         self.enter_function(item.sig.inputs.iter().filter_map(typed_input));
         visit::visit_item_fn(self, item);
         self.leave_function();
+    }
+
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        // A closure outside any function, such as a static `OptionPolicy`, is
+        // a mapping entry point of its own. One inside a function belongs to it.
+        let outermost = self.function.is_empty();
+        if outermost {
+            self.enter_function(closure.inputs.iter().filter_map(|input| match input {
+                syn::Pat::Type(typed) => typed_input(&syn::FnArg::Typed(typed.clone())),
+                _ => None,
+            }));
+        }
+        visit::visit_expr_closure(self, closure);
+        if outermost {
+            self.leave_function();
+        }
     }
 
     fn visit_pat_struct(&mut self, pattern: &'ast syn::PatStruct) {

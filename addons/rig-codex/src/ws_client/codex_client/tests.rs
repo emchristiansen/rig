@@ -6,8 +6,6 @@ use rig_core::providers::chatgpt;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::responses_api::wire::Responses;
 use rig_http::http_client::Error;
-use rig_http::wasm_compat::WasmBoxedFuture;
-use rig_http::ws_client::{CloseFrame, Frame, WebSocketConnection};
 use std::sync::{Arc, Mutex};
 
 /// A backend that keeps each handshake it is asked to open.
@@ -16,37 +14,26 @@ struct Recorder {
     handshakes: Arc<Mutex<Vec<Request<NoBody>>>>,
 }
 
-struct Silent;
-
-impl WebSocketConnection for Silent {
-    fn send(&mut self, _frame: Frame) -> WasmBoxedFuture<'_, Result<()>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-
-    fn recv(&mut self) -> WasmBoxedFuture<'_, Result<Option<Frame>>> {
-        Box::pin(std::future::ready(Ok(None)))
-    }
-
-    fn close(&mut self, _frame: Option<CloseFrame>) -> WasmBoxedFuture<'_, Result<()>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-}
-
 impl WebSocketClientExt for Recorder {
     fn connect(
         &self,
         request: Request<NoBody>,
         _options: ConnectOptions,
-    ) -> impl Future<Output = Result<BoxedWebSocketConnection>> + WasmCompatSend {
+    ) -> impl Future<Output = Result<WebSocket>> + WasmCompatSend {
         self.handshakes.lock().expect("unpoisoned").push(request);
-        async move { Ok(Box::new(Silent) as BoxedWebSocketConnection) }
+        std::future::ready(Ok(WebSocket {
+            status: http::StatusCode::SWITCHING_PROTOCOLS,
+            headers: http::HeaderMap::new(),
+            sink: Box::pin(futures::sink::unfold((), |(), _| async { Ok(()) })),
+            stream: Box::pin(futures::stream::empty()),
+        }))
     }
 }
 
 fn anonymous_wire() -> CodexResponses {
     CodexResponses::new(Responses::new(
         OpenAIConfig::with_key(&chatgpt::DIALECT, "test-token"),
-        chatgpt::GPT_5_3_CODEX,
+        "gpt-5.3-codex",
     ))
     .expect("the ChatGPT dialect speaks the Codex contract")
 }
@@ -164,7 +151,7 @@ async fn a_wire_without_a_caller_identity_opens_nothing() {
         panic!("no caller identity, no handshake");
     };
     match error {
-        Error::Instance(inner) => assert_eq!(
+        Error::Permanent(inner) => assert_eq!(
             inner.downcast_ref::<MissingCallerIdentity>(),
             Some(&MissingCallerIdentity { dialect: "chatgpt" })
         ),

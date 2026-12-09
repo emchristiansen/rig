@@ -6,33 +6,22 @@
 use super::*;
 use crate::completion::options::{CacheRetention, Effort, GenerationOptions, OnUnsupported};
 use crate::completion::{ProviderOptions, ReplayTarget};
-use crate::providers::chatgpt::extension::{ChatGptExt, ChatGptExtras, ChatGptOptions};
+use crate::providers::chatgpt::extension as backend;
+use crate::providers::openai::extension::responses::TOP_LOGPROBS;
 use crate::providers::openai::extension::{
-    AccessPrograms, ContextManagement, CyberAccess, Include, ItemPhase, OpenAiExt, OpenAiExtras,
-    OpenAiOptions, OpenAiResponsesOptions, OpenAiShared, ReasoningContext, ReasoningMode,
-    ReasoningSummary, Truncation,
+    ACCESS_PROGRAMS, AccessPrograms, BACKGROUND, CONTEXT_MANAGEMENT, CONVERSATION,
+    ContextManagement, CyberAccess, INCLUDE, Include, ItemPhase, MAX_TOOL_CALLS, METADATA,
+    OpenAiExt, PROMPT_CACHE_COMPARISON, PROMPT_CACHE_KEY, REASONING_CONTEXT, REASONING_MODE,
+    REASONING_SUMMARY, ReasoningContext, ReasoningMode, ReasoningSummary, SAFETY_IDENTIFIER, STORE,
+    TRUNCATION, Truncation, reply,
 };
 use crate::providers::openai::responses_api::Delivery;
 use crate::providers::openai::{GPT_5_6, GPT_5_6_SOL, GPT_6_SOL};
+use crate::test_utils::provider_extensions::extra_of;
 use serde_json::{Value, json};
 
 fn gpt_6() -> Responses {
     OpenAIConfig::new("test-key").responses(GPT_6_SOL)
-}
-
-/// `options` as the request's only provider entry, for `P`.
-fn entry<P: crate::completion::ProviderExtension>(options: &P::Options) -> ProviderOptions {
-    ProviderOptions::new()
-        .with::<P>(options)
-        .expect("the options are an object of sections")
-}
-
-fn shared(shared: OpenAiShared) -> ProviderOptions {
-    entry::<OpenAiExt>(&OpenAiOptions::default().shared(shared))
-}
-
-fn responses(responses: OpenAiResponsesOptions) -> ProviderOptions {
-    entry::<OpenAiExt>(&OpenAiOptions::default().responses(responses))
 }
 
 /// The unary body `wire` sends for the bare prompt with `generation` and
@@ -113,7 +102,7 @@ fn shared_store_reaches_the_body_and_shapes_history_stateless() {
     let stored = prepared_body_of(&wire, turn(history.clone()));
     let stateless = prepared_body_of(
         &wire,
-        turn(history).provider_options(shared(OpenAiShared::default().store(false))),
+        turn(history).provider_options(ProviderOptions::new().set(STORE, false)),
     );
 
     assert_eq!(reasoning_ids(&stored), vec![json!("rs_1")]);
@@ -127,7 +116,7 @@ fn shared_metadata_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        shared(OpenAiShared::default().metadata("tenant", "acme")),
+        ProviderOptions::new().insert(METADATA, "tenant", "acme"),
         json!({"metadata": {"tenant": "acme"}}),
     );
 }
@@ -137,7 +126,7 @@ fn shared_prompt_cache_key_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        shared(OpenAiShared::default().prompt_cache_key("k1")),
+        ProviderOptions::new().set(PROMPT_CACHE_KEY, "k1"),
         json!({"prompt_cache_key": "k1"}),
     );
 }
@@ -147,7 +136,7 @@ fn shared_safety_identifier_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        shared(OpenAiShared::default().safety_identifier("u-1")),
+        ProviderOptions::new().set(SAFETY_IDENTIFIER, "u-1"),
         json!({"safety_identifier": "u-1"}),
     );
 }
@@ -159,7 +148,7 @@ fn reasoning_summary_joins_the_mapped_effort() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default().reasoning(Effort::High),
-        responses(OpenAiResponsesOptions::default().reasoning_summary(ReasoningSummary::Auto)),
+        ProviderOptions::new().set(REASONING_SUMMARY, ReasoningSummary::Auto),
         json!({"reasoning": {"effort": "high", "summary": "auto"}}),
     );
 }
@@ -174,9 +163,7 @@ fn reasoning_mode_matches_the_recorded_request() {
         &wire,
         CompletionRequest::new("Reply with exactly: OK")
             .reasoning(Effort::High)
-            .provider_options(responses(
-                OpenAiResponsesOptions::default().reasoning_mode(ReasoningMode::Pro),
-            )),
+            .provider_options(ProviderOptions::new().set(REASONING_MODE, ReasoningMode::Pro)),
     );
     assert_eq!(
         body,
@@ -200,9 +187,7 @@ fn reasoning_context_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(
-            OpenAiResponsesOptions::default().reasoning_context(ReasoningContext::CurrentTurn),
-        ),
+        ProviderOptions::new().set(REASONING_CONTEXT, ReasoningContext::CurrentTurn),
         json!({
             "reasoning": {"context": "current_turn"},
             "include": ["reasoning.encrypted_content"]
@@ -215,14 +200,14 @@ fn include_is_unioned_with_the_ciphertext() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default().reasoning(Effort::Low),
-        responses(OpenAiResponsesOptions::default().include([Include::FileSearchCallResults])),
+        ProviderOptions::new().set(INCLUDE, [Include::FileSearchCallResults]),
         json!({"include": ["file_search_call.results", "reasoning.encrypted_content"]}),
     );
 }
 
 #[test]
 fn conversation_reaches_the_body_and_continues_stored() {
-    let options = responses(OpenAiResponsesOptions::default().conversation("conv_1"));
+    let options = ProviderOptions::new().set(CONVERSATION, "conv_1");
     let wire = gpt_6();
     assert!(wire.continues_stored(&prompt().provider_options(options.clone())));
     assert!(!wire.continues_stored(&prompt()));
@@ -239,7 +224,7 @@ fn truncation_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(OpenAiResponsesOptions::default().truncation(Truncation::Auto)),
+        ProviderOptions::new().set(TRUNCATION, Truncation::Auto),
         json!({"truncation": "auto"}),
     );
 }
@@ -249,9 +234,9 @@ fn context_management_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(
-            OpenAiResponsesOptions::default()
-                .context_management([ContextManagement::compaction(Some(1000))]),
+        ProviderOptions::new().set(
+            CONTEXT_MANAGEMENT,
+            [ContextManagement::compaction(Some(1000))],
         ),
         json!({"context_management": [{"type": "compaction", "compact_threshold": 1000}]}),
     );
@@ -264,7 +249,7 @@ fn prompt_cache_comparison_joins_the_mapped_ttl() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default().cache(CacheRetention::Long),
-        responses(OpenAiResponsesOptions::default().prompt_cache_comparison("resp_0")),
+        ProviderOptions::new().set(PROMPT_CACHE_COMPARISON, "resp_0"),
         json!({"prompt_cache_options": {"ttl": "12h", "comparison_response_id": "resp_0"}}),
     );
 }
@@ -274,7 +259,7 @@ fn background_reaches_the_http_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(OpenAiResponsesOptions::default().background(true)),
+        ProviderOptions::new().set(BACKGROUND, true),
         json!({"background": true}),
     );
 }
@@ -285,7 +270,7 @@ fn background_reaches_the_http_body() {
 #[test]
 fn background_is_refused_on_a_websocket_session() {
     let wire = gpt_6();
-    let typed = responses(OpenAiResponsesOptions::default().background(true));
+    let typed = ProviderOptions::new().set(BACKGROUND, true);
 
     let error = wire
         .responses_request(
@@ -324,7 +309,7 @@ fn max_tool_calls_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(OpenAiResponsesOptions::default().max_tool_calls(3)),
+        ProviderOptions::new().set(MAX_TOOL_CALLS, 3),
         json!({"max_tool_calls": 3}),
     );
 }
@@ -334,7 +319,7 @@ fn max_tool_calls_reaches_the_body() {
 #[test]
 fn top_logprobs_is_checked_like_a_raw_key() {
     let wire = gpt_6();
-    let typed = responses(OpenAiResponsesOptions::default().top_logprobs(2));
+    let typed = ProviderOptions::new().set(TOP_LOGPROBS, 2);
     let strict = prompt()
         .provider_options(typed.clone())
         .reasoning(crate::completion::Effort::Medium);
@@ -368,9 +353,9 @@ fn access_programs_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(
-            OpenAiResponsesOptions::default()
-                .access_programs(AccessPrograms::cyber(CyberAccess::Standard)),
+        ProviderOptions::new().set(
+            ACCESS_PROGRAMS,
+            AccessPrograms::cyber(CyberAccess::Standard),
         ),
         json!({"access_programs": {"cyber": "standard"}}),
     );
@@ -382,7 +367,7 @@ fn raw_additional_params_beat_typed_provider_options() {
     let body = prepared_body_of(
         &gpt_6(),
         prompt()
-            .provider_options(shared(OpenAiShared::default().store(true)))
+            .provider_options(ProviderOptions::new().set(STORE, true))
             .additional_params(json!({"store": false})),
     );
     assert_eq!(body["store"], json!(false));
@@ -395,7 +380,7 @@ fn an_openai_entry_is_not_read_by_chatgpt() {
     assert_adds(
         &chatgpt(),
         GenerationOptions::default(),
-        shared(OpenAiShared::default().prompt_cache_key("k")),
+        ProviderOptions::new().set(PROMPT_CACHE_KEY, "k"),
         json!({}),
     );
 }
@@ -406,7 +391,7 @@ fn an_openai_entry_is_not_read_by_chatgpt() {
 /// `store: false`.
 #[test]
 fn chatgpt_prompt_cache_key_reaches_the_body() {
-    let options = entry::<ChatGptExt>(&ChatGptOptions::default().prompt_cache_key("k"));
+    let options = ProviderOptions::new().set(backend::PROMPT_CACHE_KEY, "k");
     let wire = chatgpt();
     assert_adds(
         &wire,
@@ -421,11 +406,23 @@ fn chatgpt_prompt_cache_key_reaches_the_body() {
 }
 
 #[test]
+fn chatgpt_cache_options_reach_the_body_as_typed_leaves() {
+    assert_adds(
+        &chatgpt(),
+        GenerationOptions::default(),
+        ProviderOptions::new()
+            .set(backend::PROMPT_CACHE_TTL, "12h")
+            .set(backend::PROMPT_CACHE_COMPARISON, "resp_0"),
+        json!({"prompt_cache_options": {"ttl": "12h", "comparison_response_id": "resp_0"}}),
+    );
+}
+
+#[test]
 fn chatgpt_client_metadata_reaches_the_body() {
     assert_adds(
         &chatgpt(),
         GenerationOptions::default(),
-        entry::<ChatGptExt>(&ChatGptOptions::default().client_metadata("x", "y")),
+        ProviderOptions::new().insert(backend::CLIENT_METADATA, "x", "y"),
         json!({"client_metadata": {"x": "y"}}),
     );
 }
@@ -435,9 +432,9 @@ fn chatgpt_access_programs_reaches_the_body() {
     assert_adds(
         &chatgpt(),
         GenerationOptions::default(),
-        entry::<ChatGptExt>(
-            &ChatGptOptions::default()
-                .access_programs(AccessPrograms::cyber(CyberAccess::Standard)),
+        ProviderOptions::new().set(
+            backend::ACCESS_PROGRAMS,
+            AccessPrograms::cyber(CyberAccess::Standard),
         ),
         json!({"access_programs": {"cyber": "standard"}}),
     );
@@ -490,7 +487,7 @@ fn prompt_cache_options_reach_the_request_typed_and_through_additional_params() 
     let typed = body(
         &wire,
         GenerationOptions::default().cache(CacheRetention::Long),
-        responses(OpenAiResponsesOptions::default().prompt_cache_comparison("resp_0")),
+        ProviderOptions::new().set(PROMPT_CACHE_COMPARISON, "resp_0"),
     );
     let raw = prepared_body_of(
         &wire,
@@ -512,7 +509,7 @@ fn prompt_cache_options_serialize_at_request_top_level() {
     let body = body(
         &OpenAIConfig::new("test-key").responses(GPT_5_6),
         GenerationOptions::default().cache(CacheRetention::Long),
-        shared(OpenAiShared::default().prompt_cache_key("tenant:acme:v1")),
+        ProviderOptions::new().set(PROMPT_CACHE_KEY, "tenant:acme:v1"),
     );
     assert_eq!(body["prompt_cache_key"], json!("tenant:acme:v1"));
     assert_eq!(body["prompt_cache_options"]["ttl"], json!("12h"));
@@ -521,35 +518,47 @@ fn prompt_cache_options_serialize_at_request_top_level() {
 // ── extras from recorded replies ───────────────────────────────────────
 
 /// The recorded pro-mode reply: its tier, effective reasoning, retention,
-/// message phase and payer. Another provider's extras are not read from it.
+/// message phase and payer. A Chat key reads nothing from it.
 #[tokio::test]
 async fn openai_extras_from_a_unary_recording() {
     let body = cassette_body("openai/gpt_5_6_reasoning/mode_pro_with_independent_effort.yaml");
     let response = folded_unary(OpenAIConfig::new("test-key").responses(GPT_5_6_SOL), &body).await;
 
-    let extras = response
-        .extras::<OpenAiExt>()
-        .expect("the reply is OpenAI's")
-        .expect("the reply holds the extras");
     assert_eq!(
-        extras,
-        OpenAiExtras {
-            service_tier: Some("default".to_owned()),
-            reasoning_effort: Some("high".to_owned()),
-            reasoning_summary: None,
-            reasoning_mode: Some("pro".to_owned()),
-            reasoning_context: Some("all_turns".to_owned()),
-            prompt_cache_retention: Some("24h".to_owned()),
-            incomplete_reason: None,
-            phases: Some(vec![ItemPhase {
-                id: "msg_01482f6e798b81cc006ab396ad536087d0bbd9124b114f5411".to_owned(),
-                phase: Some("final_answer".to_owned()),
-            }]),
-            billing_payer: Some("developer".to_owned()),
-            ..OpenAiExtras::default()
-        }
+        extra_of(&response, reply::SERVICE_TIER).as_deref(),
+        Some("default")
     );
-    assert!(response.extras::<ChatGptExt>().is_none());
+    assert_eq!(
+        extra_of(&response, reply::REASONING_EFFORT).as_deref(),
+        Some("high")
+    );
+    assert_eq!(extra_of(&response, reply::REASONING_SUMMARY), None);
+    assert_eq!(
+        extra_of(&response, reply::REASONING_MODE).as_deref(),
+        Some("pro")
+    );
+    assert_eq!(
+        extra_of(&response, reply::REASONING_CONTEXT).as_deref(),
+        Some("all_turns")
+    );
+    assert_eq!(
+        extra_of(&response, reply::PROMPT_CACHE_RETENTION).as_deref(),
+        Some("24h")
+    );
+    assert_eq!(extra_of(&response, reply::INCOMPLETE_REASON), None);
+    assert_eq!(
+        extra_of(&response, reply::PHASES),
+        Some(vec![ItemPhase {
+            id: "msg_01482f6e798b81cc006ab396ad536087d0bbd9124b114f5411".to_owned(),
+            phase: Some("final_answer".to_owned()),
+        }])
+    );
+    assert_eq!(
+        extra_of(&response, reply::BILLING_PAYER).as_deref(),
+        Some("developer")
+    );
+    assert_eq!(extra_of(&response, reply::SYSTEM_FINGERPRINT), None);
+    assert_eq!(extra_of(&response, backend::reply::SERVICE_TIER), None);
 }
 
 /// A reply capped by its output limit, whose only item is reasoning.
@@ -558,21 +567,35 @@ async fn openai_extras_of_an_incomplete_unary_recording() {
     let body = cassette_body("openai/reasoning_matrix_responses/capped.yaml");
     let response = folded_unary(gpt_6(), &body).await;
 
-    let extras = response
-        .extras::<OpenAiExt>()
-        .expect("the reply is OpenAI's")
-        .expect("the reply holds the extras");
     assert_eq!(
-        extras.incomplete_reason.as_deref(),
-        Some("max_output_tokens")
+        extra_of(&response, reply::INCOMPLETE_REASON),
+        Some(crate::providers::openai::extension::IncompleteReason::MaxOutputTokens)
     );
-    assert_eq!(extras.reasoning_effort.as_deref(), Some("low"));
-    assert_eq!(extras.reasoning_summary.as_deref(), Some("detailed"));
-    assert_eq!(extras.reasoning_mode.as_deref(), Some("standard"));
-    assert_eq!(extras.reasoning_context.as_deref(), Some("current_turn"));
-    assert_eq!(extras.prompt_cache_retention.as_deref(), Some("in_memory"));
-    assert_eq!(extras.phases, None);
-    assert_eq!(extras.billing_payer.as_deref(), Some("developer"));
+    assert_eq!(
+        extra_of(&response, reply::REASONING_EFFORT).as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        extra_of(&response, reply::REASONING_SUMMARY).as_deref(),
+        Some("detailed")
+    );
+    assert_eq!(
+        extra_of(&response, reply::REASONING_MODE).as_deref(),
+        Some("standard")
+    );
+    assert_eq!(
+        extra_of(&response, reply::REASONING_CONTEXT).as_deref(),
+        Some("current_turn")
+    );
+    assert_eq!(
+        extra_of(&response, reply::PROMPT_CACHE_RETENTION).as_deref(),
+        Some("in_memory")
+    );
+    assert_eq!(extra_of(&response, reply::PHASES), None);
+    assert_eq!(
+        extra_of(&response, reply::BILLING_PAYER).as_deref(),
+        Some("developer")
+    );
 }
 
 /// ChatGPT answers a unary request with an event stream; its terminal
@@ -583,24 +606,29 @@ async fn chatgpt_extras_from_a_unary_recording() {
     let sse = cassette_body("chatgpt/codex_sessions/long_history_replay_nonstreaming.yaml");
     let response = folded_unary(chatgpt(), &sse).await;
 
-    let extras = response
-        .extras::<ChatGptExt>()
-        .expect("the reply is ChatGPT's")
-        .expect("the reply holds the extras");
+    let chatgpt = |key| extra_of(&response, key);
     assert_eq!(
-        extras,
-        ChatGptExtras {
-            service_tier: Some("default".to_owned()),
-            reasoning_effort: Some("none".to_owned()),
-            reasoning_summary: None,
-            reasoning_mode: Some("standard".to_owned()),
-            reasoning_context: Some("current_turn".to_owned()),
-            prompt_cache_retention: Some("24h".to_owned()),
-            incomplete_reason: None,
-            phases: None,
-        }
+        [
+            backend::reply::SERVICE_TIER,
+            backend::reply::REASONING_EFFORT,
+            backend::reply::REASONING_SUMMARY,
+            backend::reply::REASONING_MODE,
+            backend::reply::REASONING_CONTEXT,
+            backend::reply::PROMPT_CACHE_RETENTION,
+        ]
+        .map(chatgpt),
+        [
+            Some("default".to_owned()),
+            Some("none".to_owned()),
+            None,
+            Some("standard".to_owned()),
+            Some("current_turn".to_owned()),
+            Some("24h".to_owned()),
+        ]
     );
-    assert!(response.extras::<OpenAiExt>().is_none());
+    assert_eq!(extra_of(&response, backend::reply::INCOMPLETE_REASON), None);
+    assert_eq!(extra_of(&response, backend::reply::PHASES), None);
+    assert_eq!(extra_of(&response, reply::SERVICE_TIER), None);
 }
 
 /// One prompt answered unary and streamed: every field reads the same from
@@ -613,35 +641,41 @@ async fn openai_extras_read_the_same_from_streamed_and_unary_recordings() {
     );
     let streamed =
         cassette_body("openai/raw_stream_capture_matrix/responses_stream_raw_exposes_status.yaml");
-    let extras = |response: completion::CompletionResponse| {
-        response
-            .extras::<OpenAiExt>()
-            .expect("the reply is OpenAI's")
-            .expect("the reply holds the extras")
+    let from_body = folded_unary(wire(), &unary).await;
+    let from_stream = folded_stream(wire(), &streamed).await;
+    let fields = |response: &completion::CompletionResponse| {
+        // Keys of two schemas share one type once bound.
+        [
+            reply::SERVICE_TIER.on::<OpenAiExt>(),
+            reply::REASONING_EFFORT.on(),
+            reply::REASONING_SUMMARY.on(),
+            reply::REASONING_MODE.on(),
+            reply::REASONING_CONTEXT.on(),
+            reply::PROMPT_CACHE_RETENTION.on(),
+        ]
+        .map(|key| extra_of(response, key))
     };
-    let from_body = extras(folded_unary(wire(), &unary).await);
-    let from_stream = extras(folded_stream(wire(), &streamed).await);
 
-    assert_eq!(from_body.billing_payer.as_deref(), Some("developer"));
-    assert_eq!(from_stream.billing_payer, None);
-    assert_eq!(from_stream.service_tier.as_deref(), Some("default"));
     assert_eq!(
-        from_stream.prompt_cache_retention.as_deref(),
+        extra_of(&from_body, reply::BILLING_PAYER).as_deref(),
+        Some("developer")
+    );
+    assert_eq!(extra_of(&from_stream, reply::BILLING_PAYER), None);
+    assert_eq!(
+        extra_of(&from_stream, reply::SERVICE_TIER).as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        extra_of(&from_stream, reply::PROMPT_CACHE_RETENTION).as_deref(),
         Some("in_memory")
     );
-    let phases = |extras: &OpenAiExtras| extras.phases.as_ref().map(Vec::len);
+    let phases = |response| extra_of(response, reply::PHASES).as_ref().map(Vec::len);
     assert_eq!(phases(&from_stream), Some(1));
     assert_eq!(phases(&from_body), Some(1));
+    assert_eq!(fields(&from_body), fields(&from_stream));
     assert_eq!(
-        OpenAiExtras {
-            billing_payer: None,
-            phases: None,
-            ..from_body
-        },
-        OpenAiExtras {
-            phases: None,
-            ..from_stream
-        }
+        extra_of(&from_body, reply::INCOMPLETE_REASON),
+        extra_of(&from_stream, reply::INCOMPLETE_REASON)
     );
 }
 
@@ -651,17 +685,18 @@ async fn openai_extras_read_the_same_from_streamed_and_unary_recordings() {
 #[tokio::test]
 async fn chatgpt_extras_read_the_same_phases_from_both_paths() {
     let sse = cassette_body("chatgpt/codex_sessions/streamed_phase_round_trips_on_follow_up.yaml");
-    let extras = |response: completion::CompletionResponse| {
-        response
-            .extras::<ChatGptExt>()
-            .expect("the reply is ChatGPT's")
-            .expect("the reply holds the extras")
+    let fields = |response: completion::CompletionResponse| {
+        (
+            extra_of(&response, backend::reply::PHASES),
+            extra_of(&response, backend::reply::SERVICE_TIER),
+            extra_of(&response, backend::reply::REASONING_EFFORT),
+        )
     };
-    let from_body = extras(folded_unary(chatgpt(), &sse).await);
-    let from_stream = extras(folded_stream(chatgpt(), &sse).await);
+    let from_body = fields(folded_unary(chatgpt(), &sse).await);
+    let from_stream = fields(folded_stream(chatgpt(), &sse).await);
 
     assert_eq!(
-        from_stream.phases,
+        from_stream.0,
         Some(vec![ItemPhase {
             id: "msg_0f892fbd3994996e016abc8bbc3e3c87d2913ed196f7d239c2".to_owned(),
             phase: Some("final_answer".to_owned()),

@@ -1,6 +1,7 @@
 use rig_core::tool::{FilesChanged, HunkLine, Tool, ToolContext};
 
 use super::{Edit, EditArgs, Replacement, apply, batch_failure};
+use crate::workspace::{Contents, Local, Workspace};
 
 /// A misspelled key inside an edit, such as `replaceAll`, is refused
 /// rather than ignored, which would replace one match instead of all.
@@ -284,4 +285,284 @@ fn edits_apply_in_order_even_where_they_overlap() {
         ),
         "{refused}"
     );
+}
+
+/// A change past the 300 characters a reply shows of a line is not lost:
+/// the cut says where the change is, and the command it gives shows it,
+/// on a line of 350 characters and of 4,000.
+#[cfg(unix)]
+#[test]
+fn a_change_past_the_cut_says_where_it_is() {
+    let edit_tool = Edit::default();
+    let path = std::env::temp_dir().join(format!("rig-tools-wide-{}.txt", std::process::id()));
+    let cases = [
+        (340, 7, "the change is at bytes 341-343", "301-350"),
+        (4000, 0, "the change is at bytes 4001-4003", "301-4003"),
+    ];
+    for (before, after, at, window) in cases {
+        let line = |middle: &str| format!("{}{middle}{}\n", "0".repeat(before), "0".repeat(after));
+        std::fs::write(&path, format!("first\n{}", line("OLD"))).ok();
+        let mut context = ToolContext::new();
+        let args = EditArgs::new(path.to_string_lossy(), [Replacement::new("OLD", "NEW")]);
+        let reply = futures::executor::block_on(Tool::call(&edit_tool, &mut context, args))
+            .unwrap_or_default();
+        let mark = format!(
+            "{} [… cut at byte 300 of {}; {at}: in `shell`, `",
+            "0".repeat(300),
+            before + after + 3
+        );
+        let shown = reply
+            .split_once(&mark)
+            .and_then(|(_, rest)| rest.split_once(&format!("` shows bytes {window}]")))
+            .map(|(command, _)| {
+                let ran = crate::ShellArgs::new(command);
+                futures::executor::block_on(crate::Shell::default().run(ran))
+                    .map(|ran| ran.output)
+                    .unwrap_or_default()
+            });
+        assert!(
+            shown.is_some_and(|shown| shown.contains("NEW")),
+            "{reply:.600}"
+        );
+    }
+    // A byte-order mark before line 1 counts in its bytes.
+    std::fs::write(&path, format!("\u{feff}{}OLD\n", "0".repeat(4000))).ok();
+    let mut context = ToolContext::new();
+    let args = EditArgs::new(path.to_string_lossy(), [Replacement::new("OLD", "NEW")]);
+    let reply =
+        futures::executor::block_on(Tool::call(&edit_tool, &mut context, args)).unwrap_or_default();
+    std::fs::remove_file(&path).ok();
+    assert!(
+        reply.contains("[… cut at byte 303 of 4006; the change is at bytes 4004-4006: in `shell`")
+            && reply.contains("| cut -b 304-4006 |"),
+        "{reply:.600}"
+    );
+}
+
+/// A loose match found at several places is not told to use `replace_all`,
+/// which takes exact matches only.
+#[test]
+fn a_loose_ambiguous_match_is_not_sent_to_replace_all() {
+    let text = "a = 1  \nb\na = 1\t\nb\n";
+    let loose = apply("a.txt", text, &[Replacement::new("a = 1\nb", "a = 2\nb")]);
+    let why = loose
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(why.contains("loosely matches 2 places"), "{why}");
+    assert!(!why.contains("replace_all"), "{why}");
+    let exact = apply("a.txt", "x\nx\n", &[Replacement::new("x", "y")]);
+    let why = exact
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        why.contains("or set `replace_all` to change every one"),
+        "{why}"
+    );
+}
+
+/// The closest text to an `old_text` not found marks a line it cut, so it
+/// is not copied as if whole.
+#[test]
+fn the_closest_text_marks_a_line_it_cut() {
+    let line = format!("{}OLD", "0".repeat(340));
+    let wanted = format!("{}OLX", "0".repeat(340));
+    let missed = apply(
+        "a.txt",
+        &format!("{line}\n"),
+        &[Replacement::new(wanted, "NEW")],
+    );
+    let why = missed
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        why.ends_with(&format!("is line 1:\n{} […]", "0".repeat(300))),
+        "{why}"
+    );
+}
+
+/// This machine, where another writer changes a file right after its
+/// first read.
+#[derive(Debug)]
+struct Raced(std::sync::Mutex<Option<String>>);
+
+impl Workspace for Raced {
+    fn stat(&self, path: &std::path::Path) -> std::io::Result<crate::workspace::Stat> {
+        Local.stat(path)
+    }
+    fn read(&self, path: &std::path::Path, limit: u64) -> std::io::Result<Contents> {
+        let read = Local.read(path, limit);
+        let other = self.0.lock().ok().and_then(|mut other| other.take());
+        if let Some(other) = other {
+            std::fs::write(path, other)?;
+        }
+        read
+    }
+    fn write(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        Local.write(path, bytes)
+    }
+    fn write_if(
+        &self,
+        path: &std::path::Path,
+        bytes: &[u8],
+        held: Option<&rig_core::tool::ContentHash>,
+    ) -> std::io::Result<Option<Contents>> {
+        Local.write_if(path, bytes, held)
+    }
+    fn remove(&self, path: &std::path::Path) -> std::io::Result<()> {
+        Local.remove(path)
+    }
+    fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        Local.rename(from, to)
+    }
+    fn canonical(&self, path: &std::path::Path) -> std::path::PathBuf {
+        Local.canonical(path)
+    }
+    fn files(
+        &self,
+        root: &std::path::Path,
+        glob: Option<&str>,
+        listing: crate::workspace::Listing,
+    ) -> std::io::Result<crate::workspace::Listed> {
+        Local.files(root, glob, listing)
+    }
+    fn spawn(
+        &self,
+        launcher: &crate::process::Launcher,
+        dir: Option<&std::path::Path>,
+        program: &std::ffi::OsStr,
+        args: &[std::ffi::OsString],
+        how: crate::process::Spawn,
+    ) -> std::io::Result<crate::process::Process> {
+        Local.spawn(launcher, dir, program, args, how)
+    }
+}
+
+/// An edit of a file not seen before is made from what a read finds, and
+/// written only while the file still holds that: what another writer
+/// wrote between the two is kept, and the edit made to it.
+#[test]
+fn an_edit_keeps_what_was_written_between_its_read_and_its_write() {
+    let path = std::env::temp_dir().join(format!("rig-tools-raced-{}.txt", std::process::id()));
+    std::fs::write(&path, "one\ntwo\n").ok();
+    let raced = Raced(std::sync::Mutex::new(Some("one\ntwo\nthree\n".to_owned())));
+    let args = EditArgs::new(path.to_string_lossy(), [Replacement::new("one", "1")]);
+    let edited = super::edit(&raced, &crate::Seen::default(), path.clone(), args);
+    let written = std::fs::read_to_string(&path).ok();
+    std::fs::remove_file(&path).ok();
+    assert!(edited.is_ok(), "{:?}", edited.err());
+    assert_eq!(written.as_deref(), Some("1\ntwo\nthree\n"));
+}
+
+/// An edit stops after [`MAX_WRITE_TRIES`] guarded conflicts and never
+/// falls back to an unguarded [`Workspace::write`]: both when another
+/// writer changes an unrelated line on every attempt and when `write_if`
+/// returns equal text. An `Unsupported` error from a no-hash remote fails
+/// immediately on attempt 1 with zero unguarded writes.
+#[test]
+fn edit_caps_conflicts_and_never_falls_back_to_unguarded_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        AlwaysChange,
+        ReturnEqual,
+        Unsupported,
+    }
+    #[derive(Debug)]
+    struct Conflict {
+        mode: Mode,
+        write_ifs: AtomicUsize,
+        writes: AtomicUsize,
+    }
+    impl std::fmt::Debug for Mode {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Mode")
+        }
+    }
+    impl Workspace for Conflict {
+        fn stat(&self, path: &std::path::Path) -> std::io::Result<crate::workspace::Stat> {
+            Local.stat(path)
+        }
+        fn read(&self, path: &std::path::Path, limit: u64) -> std::io::Result<Contents> {
+            Local.read(path, limit)
+        }
+        fn write(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Local.write(path, bytes)
+        }
+        fn write_if(
+            &self,
+            path: &std::path::Path,
+            _bytes: &[u8],
+            _held: Option<&rig_core::tool::ContentHash>,
+        ) -> std::io::Result<Option<Contents>> {
+            let n = self.write_ifs.fetch_add(1, Ordering::SeqCst);
+            match self.mode {
+                Mode::AlwaysChange => {
+                    let body = format!("one\ntwo\nline-{n}\n");
+                    std::fs::write(path, &body)?;
+                    let bytes = body.into_bytes();
+                    let size = bytes.len() as u64;
+                    Ok(Some(Contents { bytes, size }))
+                }
+                Mode::ReturnEqual => Ok(Some(Local.read(path, crate::MAX_FILE_BYTES)?)),
+                Mode::Unsupported => Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "cannot guard write",
+                )),
+            }
+        }
+        fn remove(&self, path: &std::path::Path) -> std::io::Result<()> {
+            Local.remove(path)
+        }
+        fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+            Local.rename(from, to)
+        }
+        fn canonical(&self, path: &std::path::Path) -> std::path::PathBuf {
+            Local.canonical(path)
+        }
+        fn files(
+            &self,
+            root: &std::path::Path,
+            glob: Option<&str>,
+            listing: crate::workspace::Listing,
+        ) -> std::io::Result<crate::workspace::Listed> {
+            Local.files(root, glob, listing)
+        }
+        fn spawn(
+            &self,
+            launcher: &crate::process::Launcher,
+            dir: Option<&std::path::Path>,
+            program: &std::ffi::OsStr,
+            args: &[std::ffi::OsString],
+            how: crate::process::Spawn,
+        ) -> std::io::Result<crate::process::Process> {
+            Local.spawn(launcher, dir, program, args, how)
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("rig-tools-conflict-{}.txt", std::process::id()));
+    for (mode, expected_tries, expected_msg) in [
+        (Mode::AlwaysChange, super::MAX_WRITE_TRIES, "kept changing"),
+        (Mode::ReturnEqual, super::MAX_WRITE_TRIES, "kept changing"),
+        (Mode::Unsupported, 1, "cannot guard write"),
+    ] {
+        std::fs::write(&path, "one\ntwo\n").ok();
+        let ws = Conflict {
+            mode,
+            write_ifs: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        };
+        let args = EditArgs::new(path.to_string_lossy(), [Replacement::new("one", "1")]);
+        let res = super::edit(&ws, &crate::Seen::default(), path.clone(), args);
+        assert!(res.is_err(), "{res:?}");
+        let err = res.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains(expected_msg), "{err}");
+        assert_eq!(ws.write_ifs.load(Ordering::SeqCst), expected_tries);
+        assert_eq!(ws.writes.load(Ordering::SeqCst), 0);
+    }
+    std::fs::remove_file(&path).ok();
 }

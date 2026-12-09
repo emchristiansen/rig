@@ -48,9 +48,7 @@ pub struct LongTermMemoryPlugin;
 
 impl Plugin for LongTermMemoryPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<WatchPlugin>() {
-            app.add_plugins(WatchPlugin);
-        }
+        app.ensure_plugin(WatchPlugin);
         app.init_resource::<ProjectRoot>()
             .init_resource::<RigHome>()
             .init_resource::<MemoryOff>()
@@ -77,7 +75,7 @@ impl Plugin for LongTermMemoryPlugin {
                 memory,
             )
             .add_systems(Startup, open)
-            .add_systems(Update, (reload, edited).before(AgentLoop))
+            .add_systems(Update, (reload, edited).after(PollTasks).before(AgentLoop))
             .configure_sets(AgentPass, MemorySystems.in_set(PrepareSystems::Edit))
             .add_systems(AgentPass, recall.in_set(MemorySystems));
     }
@@ -355,7 +353,10 @@ fn reload(
     files: Query<(), With<MemoryFile>>,
     memories: Option<ResMut<Memories>>,
 ) {
-    let changed = changes.read().any(|change| files.contains(change.watch));
+    let changed = (changes.read())
+        .filter(|change| files.contains(change.watch) && change.event.names_files())
+        .count()
+        > 0;
     if let Some(mut memories) = memories.filter(|_| changed) {
         memories.read();
     }
@@ -450,13 +451,7 @@ fn recall(
 
 /// The text of a message's content.
 fn text_of(content: &[UserContent]) -> String {
-    let texts: Vec<&str> = content
-        .iter()
-        .filter_map(|item| match item {
-            UserContent::Text(text) => Some(text.text()),
-            _ => None,
-        })
-        .collect();
+    let texts: Vec<&str> = content.iter().filter_map(UserContent::as_text).collect();
     texts.join("\n")
 }
 

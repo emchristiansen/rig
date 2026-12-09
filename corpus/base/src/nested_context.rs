@@ -1,17 +1,13 @@
-//! Nested project context (spec `29-nested-context.md`): the instruction
-//! files (`AGENTS.md`) of the project's subdirectories
+//! Nested project context: the instruction files (`AGENTS.md`) of the project's subdirectories
 //! reach an agent when it first works there, not up front.
 //!
-//! When a tool call names a `path` or a `cwd` under the project root, each
-//! directory between the root and that place is checked for an instruction
-//! file. The root is left out: rig's `AgentsMdPlugin` puts the root's file
-//! in the system prompt, so adding it here would give it twice. A Review
-//! system adds each one this agent was not given yet to the call's result
-//! before it is committed, and again, as a change, one whose text changed
-//! since. What each agent was given is saved with the session and
-//! forgotten when its conversation is condensed, so a compacted agent is
-//! told again on its next access. The Review system is in the public
-//! [`NestedContextSystems`] set, so another reviewer that replaces tool
+//! When a tool call names a `path` or a `cwd` under the project root, each directory between
+//! the root and that place is checked for an instruction file; the root's own file is left out,
+//! as it is already in the system prompt. Each file this agent was not given yet is added to
+//! the call's result before it is committed, and again, as a change, one whose text changed
+//! since. What each agent was given is saved with the session and forgotten when its
+//! conversation is condensed, so a compacted agent is told again on its next access. The Review
+//! system is in the public [`NestedContextSystems`] set, so another reviewer that replaces tool
 //! outcomes orders against it.
 
 use std::collections::BTreeMap;
@@ -23,14 +19,13 @@ use rig_harness::rig_core::effect::Answered;
 use rig_harness::rig_core::message::ToolResultContent;
 use rig_harness::rig_core::tool::ToolOutput;
 use rig_harness::rig_memory::summary_in;
-use rig_tools::fs::read_prefix;
 use rig_tools::workspace::{Local, Workspace};
 
 #[cfg(test)]
 mod tests;
 
 /// The most bytes of one instruction file given.
-const MAX_FILE_BYTES: usize = 32 * 1024;
+const MAX_FILE_BYTES: u64 = 32 * 1024;
 
 /// Adds nested instruction files to the results of the calls working
 /// under them.
@@ -133,10 +128,10 @@ fn nested_files(root: &Path, place: &Path) -> Vec<(String, String, String)> {
         if !file.is_file() {
             continue;
         }
-        let Ok(contents) = read_prefix(&file, MAX_FILE_BYTES) else {
+        let Ok(contents) = Local.read(&file, MAX_FILE_BYTES) else {
             continue;
         };
-        let text = contents.text.trim().to_owned();
+        let text = contents.text().trim().to_owned();
         let (Ok(key), Ok(dir)) = (file.strip_prefix(&root), at.strip_prefix(&root)) else {
             continue;
         };

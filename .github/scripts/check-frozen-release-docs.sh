@@ -5,23 +5,18 @@
 # requests' `## Changelog` / `## Migration` sections and the public API diff.
 # An ordinary PR never edits them — that is what makes several in-flight PRs
 # rebase cleanly. This guard fails a PR whose diff against its base touches
-# any of them. Release PRs (`release-plz-*` head branch or the `release`
-# label) are exempted by the workflow's job condition, not here.
-#
-# A fork does not write these documents: it takes them from this repository
-# when it merges a release. There the base is the fork's own line, and a PR
-# that merges a release differs from it in every release document the
-# release wrote. So where the documents come from is named separately from
-# the base (UPSTREAM_REF, by default the base). A release document may differ
-# from the base only by being, byte for byte, what the newest commit of that
-# history contained in HEAD says it is: a merged release passes, and any
-# other edit of a release document fails as it does here. In this repository
-# the two refs are the same and the rule is the one above.
+# any of them. Release PRs bypass this check by their head branch or release label.
+# A fork can also import the exact release documents of the upstream revision it merges.
 
 set -euo pipefail
 
 base_ref="${1:-${BASE_REF:-origin/main}}"
 readonly base_ref
+
+if [[ "${HEAD_REF:-}" == release-plz-* || " ${LABELS:-} " == *" release "* ]]; then
+    echo "Release PR: release documents may change."
+    exit 0
+fi
 readonly frozen_pattern='^(CHANGELOG\.md|MIGRATING\.md|crates/[^/]+/CHANGELOG\.md|docs/migrations/.+)$'
 readonly canonical_repository='0xPlaygrounds/rig'
 

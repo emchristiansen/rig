@@ -7,8 +7,7 @@
 //! ```
 use crate::completion::{AssistantContent, CompletionRequest, Message, Usage};
 use crate::message::{
-    DocumentData, DocumentSourceKind, Image, MimeType, Opaque, ToolResult, ToolResultContent,
-    UserContent,
+    DocumentData, DocumentSourceKind, Image, MimeType, ToolResult, ToolResultContent, UserContent,
 };
 use base64::Engine;
 use serde::Serialize;
@@ -57,7 +56,8 @@ macro_rules! __rig_canonical_completion_span {
             gen_ai.usage.tool_use_prompt_tokens = $crate::telemetry::__tracing::field::Empty,
             gen_ai.usage.reasoning_tokens = $crate::telemetry::__tracing::field::Empty,
             gen_ai.input.messages = $crate::telemetry::__tracing::field::Empty,
-            gen_ai.output.messages = $crate::telemetry::__tracing::field::Empty
+            gen_ai.output.messages = $crate::telemetry::__tracing::field::Empty,
+            gen_ai.tool.definitions = $crate::telemetry::__tracing::field::Empty
             $($extra)*
         )
     };
@@ -227,20 +227,6 @@ macro_rules! completion_parent_span {
 // constants it implements.
 pub use crate::completion_parent_span;
 
-/// Classification of the current span for completion-parent adoption.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompletionParentVerdict {
-    /// The marker and all required fields are present.
-    Adopt,
-    /// The marker, but the span omits at least one field in
-    /// [`COMPLETION_PARENT_REQUIRED_FIELDS`]. The missing names are computed
-    /// only if a warning is emitted.
-    RejectMissingFields,
-    /// No marker at all: an ordinary ambient span that becomes the parent of a
-    /// fresh `rig::completions` child. Never warns.
-    NotAParent,
-}
-
 /// Returns undeclared required fields for the warning diagnostic.
 fn missing_required_fields(metadata: &tracing::Metadata<'_>) -> Vec<&'static str> {
     let fields = metadata.fields();
@@ -249,25 +235,6 @@ fn missing_required_fields(metadata: &tracing::Metadata<'_>) -> Vec<&'static str
         .copied()
         .filter(|name| fields.field(name).is_none())
         .collect()
-}
-
-/// Classifies span metadata without logging or changing global state.
-fn classify_completion_parent(metadata: &tracing::Metadata<'_>) -> CompletionParentVerdict {
-    let fields = metadata.fields();
-    // Exact match, never a prefix: a runtime field that merely starts with the
-    // marker name (`rig.completion_parent.id`, say) is not the marker and must
-    // not make its span a rejected parent.
-    if fields.field(COMPLETION_PARENT_MARKER_FIELD).is_none() {
-        return CompletionParentVerdict::NotAParent;
-    }
-    if COMPLETION_PARENT_REQUIRED_FIELDS
-        .iter()
-        .all(|name| fields.field(name).is_some())
-    {
-        CompletionParentVerdict::Adopt
-    } else {
-        CompletionParentVerdict::RejectMissingFields
-    }
 }
 
 /// Incomplete parent callsites already reported, bounded by the program's
@@ -285,42 +252,25 @@ static NEAR_MISS_WARNED: LazyLock<Mutex<HashSet<Identifier>>> =
 /// test independent of callsite identity, ordering, and runner.
 #[cfg(test)]
 fn reset_near_miss_warnings() {
-    NEAR_MISS_WARNED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
+    crate::lock(&NEAR_MISS_WARNED).clear();
 }
 
 /// Warns once per incomplete parent callsite, recovering a poisoned dedup lock.
 /// A subscriber panic must not prevent subsequent completions.
-fn warn_once_on_completion_parent_verdict(
-    verdict: CompletionParentVerdict,
-    metadata: &tracing::Metadata<'_>,
-) {
-    match verdict {
-        CompletionParentVerdict::Adopt | CompletionParentVerdict::NotAParent => {}
-        CompletionParentVerdict::RejectMissingFields => {
-            let first_sighting = {
-                let mut warned = NEAR_MISS_WARNED
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                warned.insert(metadata.callsite())
-            };
-            // Release the lock before invoking subscribers, which may re-enter
-            // the builder and deadlock if the guard is still held.
-            if !first_sighting {
-                return;
-            }
-            tracing::warn!(
-                marker = COMPLETION_PARENT_MARKER_FIELD,
-                missing_fields = ?missing_required_fields(metadata),
-                "completion-parent span declares the marker but not every required field \
-                 and is not adopted; provider telemetry lands on a fresh child span \
-                 instead — declare the span with \
-                 `rig_core::telemetry::completion_parent_span!`"
-            );
-        }
+fn warn_once_on_missing_fields(metadata: &tracing::Metadata<'_>, missing: &[&'static str]) {
+    // Release the lock before invoking subscribers, which may re-enter
+    // the builder and deadlock if the guard is still held.
+    if !crate::lock(&NEAR_MISS_WARNED).insert(metadata.callsite()) {
+        return;
     }
+    tracing::warn!(
+        marker = COMPLETION_PARENT_MARKER_FIELD,
+        missing_fields = ?missing,
+        "completion-parent span declares the marker but not every required field \
+         and is not adopted; provider telemetry lands on a fresh child span \
+         instead — declare the span with \
+         `rig_core::telemetry::completion_parent_span!`"
+    );
 }
 
 macro_rules! new_modality_span {
@@ -435,9 +385,13 @@ impl<'a> SpanBuilder<'a> {
     fn adopt_completion_parent(&self) -> Option<tracing::Span> {
         let current = tracing::Span::current();
         let metadata = current.metadata()?;
-        let verdict = classify_completion_parent(metadata);
-        warn_once_on_completion_parent_verdict(verdict, metadata);
-        if verdict != CompletionParentVerdict::Adopt {
+        // Exact match, never a prefix: a runtime field that merely starts with the
+        // marker name (`rig.completion_parent.id`, say) is not the marker and must
+        // not make its span a rejected parent.
+        metadata.fields().field(COMPLETION_PARENT_MARKER_FIELD)?;
+        let missing = missing_required_fields(metadata);
+        if !missing.is_empty() {
+            warn_once_on_missing_fields(metadata, &missing);
             return None;
         }
         current.record("gen_ai.operation.name", self.operation.as_str());
@@ -471,14 +425,12 @@ enum TelemetryPart {
         content: String,
     },
     ToolCall {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: String,
         name: String,
         arguments: serde_json::Value,
     },
     ToolCallResponse {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: String,
         response: serde_json::Value,
     },
     Reasoning {
@@ -545,16 +497,8 @@ fn image_part(image: &Image) -> Option<TelemetryPart> {
     media_part(&image.data, image.media_type.as_ref(), "image")
 }
 
-/// A provider-only item, named by its `type` and nothing else: its payload
-/// is the provider's, not content.
-fn opaque_part(opaque: &Opaque) -> TelemetryPart {
-    TelemetryPart::Opaque {
-        kind: opaque.kind().unwrap_or("unknown").to_owned(),
-    }
-}
-
 fn tool_result_response(result: &ToolResult) -> serde_json::Value {
-    let mut content = result
+    let content = result
         .content
         .iter()
         .filter_map(|content| match content {
@@ -566,10 +510,9 @@ fn tool_result_response(result: &ToolResult) -> serde_json::Value {
         })
         .collect::<Vec<_>>();
 
-    if content.len() == 1 {
-        content.pop().unwrap_or(serde_json::Value::Null)
-    } else {
-        serde_json::Value::Array(content)
+    match <[_; 1]>::try_from(content) {
+        Ok([only]) => only,
+        Err(content) => serde_json::Value::Array(content),
     }
 }
 
@@ -581,7 +524,7 @@ fn user_parts(content: &[UserContent]) -> Vec<TelemetryPart> {
                 content: text.text.clone(),
             }),
             UserContent::ToolResult(result) => Some(TelemetryPart::ToolCallResponse {
-                id: Some(result.call.to_string()),
+                id: result.call.to_string(),
                 response: tool_result_response(result),
             }),
             UserContent::Image(image) => image_part(image),
@@ -606,20 +549,24 @@ fn user_parts(content: &[UserContent]) -> Vec<TelemetryPart> {
 fn assistant_parts(content: &[AssistantContent]) -> Vec<TelemetryPart> {
     content
         .iter()
-        .flat_map(|content| match content {
-            AssistantContent::Text(text) => vec![TelemetryPart::Text {
+        .filter_map(|content| match content {
+            AssistantContent::Text(text) => Some(TelemetryPart::Text {
                 content: text.text.clone(),
-            }],
-            AssistantContent::ToolCall(tool_call) => vec![TelemetryPart::ToolCall {
-                id: Some(tool_call.id.to_string()),
+            }),
+            AssistantContent::ToolCall(tool_call) => Some(TelemetryPart::ToolCall {
+                id: tool_call.id.to_string(),
                 name: tool_call.function.name.clone().into(),
                 arguments: tool_call.function.arguments_value(),
-            }],
-            AssistantContent::Reasoning(reasoning) => vec![TelemetryPart::Reasoning {
+            }),
+            AssistantContent::Reasoning(reasoning) => Some(TelemetryPart::Reasoning {
                 content: reasoning.text.clone(),
-            }],
-            AssistantContent::Image(image) => image_part(image).into_iter().collect(),
-            AssistantContent::Opaque(opaque) => vec![opaque_part(opaque)],
+            }),
+            AssistantContent::Image(image) => image_part(image),
+            // A provider-only item is named by its `type` and nothing else:
+            // its payload is the provider's, not content.
+            AssistantContent::Opaque(opaque) => Some(TelemetryPart::Opaque {
+                kind: opaque.kind().unwrap_or("unknown").to_owned(),
+            }),
         })
         .collect()
 }

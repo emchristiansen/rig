@@ -1,7 +1,7 @@
 //! The websocket connection: a socket the caller polls itself, each operation
 //! in the runtime context of [`rig_http::runtime`].
 
-use crate::ws_client::{CloseFrame, Frame, ReadyFrame};
+use crate::ws_client::{CloseFrame, Frame, ReadyFrame, WebSocketConnection};
 use futures::{SinkExt, StreamExt};
 use rig_http::http_client::Result;
 use rig_http::wasm_compat::WasmBoxedFuture;
@@ -19,7 +19,7 @@ pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// a cancelled receive leaves unread frames in the socket.
 pub(crate) struct Connection(pub(crate) Socket);
 
-impl rig_http::ws_client::WebSocketConnection for Connection {
+impl WebSocketConnection for Connection {
     fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, Result<()>> {
         let send = async move {
             self.0
@@ -57,9 +57,6 @@ impl rig_http::ws_client::WebSocketConnection for Connection {
         };
         Box::pin(async move { rig_http::runtime::bind(close)?.await })
     }
-}
-
-impl crate::ws_client::WebSocketConnection for Connection {
     /// Polls the socket exactly once per frame and never suspends, so the
     /// returned future resolves on its first poll.
     ///

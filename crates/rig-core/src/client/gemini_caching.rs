@@ -6,15 +6,16 @@
 use futures::StreamExt;
 use serde::Deserialize;
 
-use crate::driver::{Exchange, Model, Opened, Opening, Transport};
+use crate::driver::{Exchange, Model, Opening, Transport};
 use crate::error::ProviderError;
 use crate::providers::gemini::cached_content::CachedContents;
 use crate::providers::gemini::caching::{
-    CacheBook, Create, Lease, Parsed, cache_body, digests, is_user_text, parse, short_digest,
-    stripped,
+    CacheBook, Create, DELETE_TIMEOUT, Lease, Parsed, Plan, cache_body, digests, is_user_text,
+    parse, short_digest, stripped,
 };
 use crate::providers::gemini::completion::{GenerateContent, ThoughtReplay};
 use crate::providers::internal::wire::classify_untyped_line;
+use crate::wasm_compat::timeout;
 use crate::wire::{Body, Encoded, Framing, Mode, WireEvent, WireFrame};
 
 impl CacheBook {
@@ -42,17 +43,29 @@ impl CacheBook {
         survived
     }
 
-    /// Delete every cache the book still holds. A cache already gone (403)
-    /// counts as deleted.
+    /// Delete every cache in [`Self::leases`], keeping any whose delete fails,
+    /// after waiting up to 10 seconds for a create in flight. It stops at the
+    /// first delete with no answer in 10 seconds, and logs what is left. A
+    /// cache already gone (403) counts as deleted.
     pub async fn close<T>(&self, caches: &Model<CachedContents, T>)
     where
         T: Transport<CachedContents>,
     {
+        self.book().closes += 1;
+        if timeout(DELETE_TIMEOUT, self.create.lock()).await.is_err() {
+            tracing::warn!(target: "gemini.cache", "close gave up waiting for a cache create");
+        }
         for lease in self.leases() {
-            let result = caches.delete(&lease.name).await;
+            let Ok(result) = timeout(DELETE_TIMEOUT, caches.delete(&lease.name)).await else {
+                let left: Vec<String> = self.leases().into_iter().map(|l| l.name).collect();
+                let left = left.join(", ");
+                tracing::warn!(target: "gemini.cache", %left, "cache delete timed out");
+                return;
+            };
             let gone = matches!(result, Ok(()) | Err(ProviderError::CacheExpired { .. }));
             if !gone {
                 tracing::warn!(target: "gemini.cache", name = %lease.name, "cache delete failed");
+                continue;
             }
             self.retired(&lease);
         }
@@ -99,117 +112,63 @@ fn model_of(path: &str) -> Option<String> {
     matches!(verb, "generateContent" | "streamGenerateContent").then(|| model.to_owned())
 }
 
-/// `payload` with `bytes` as its body.
-fn with_body(payload: &Encoded, bytes: Vec<u8>) -> Result<Encoded, ProviderError> {
-    let mut builder = http::Request::builder()
-        .method(payload.request.method().clone())
-        .uri(payload.request.uri().clone());
-    for (name, value) in payload.request.headers() {
-        builder = builder.header(name, value);
-    }
-    let request = builder
-        .body(Body::Bytes(bytes))
-        .map_err(|error| ProviderError::request(error.to_string()))?;
-    Ok(Encoded {
-        request,
-        framing: payload.framing,
-        request_id_header: payload.request_id_header,
-        relaxed_content_type: payload.relaxed_content_type,
-        route: payload.route,
-        project: payload.project,
-        analysis_only: payload.analysis_only,
-    })
-}
-
-/// A `cachedContents` reply: its status (when it failed) and its body.
-struct Reply {
-    status: Option<u16>,
-    body: String,
-    error: Option<String>,
+/// Whether the provider said the cache `error` is about is gone.
+fn gone(error: &ProviderError) -> bool {
+    use http::StatusCode;
+    let status = error.provider_response_status();
+    matches!(status, Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND))
 }
 
 impl<T> Caching<T>
 where
     T: Transport<GenerateContent>,
 {
-    /// Send one `cachedContents` request through the inner transport.
-    async fn resource(&self, method: http::Method, path: &str, body: Option<Vec<u8>>) -> Reply {
-        let request = http::Request::builder()
-            .method(method)
-            .uri(self.config.uri(path))
+    /// Send one `cachedContents` request through the inner transport. Returns
+    /// the reply's body.
+    async fn resource(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<String, ProviderError> {
+        let request = self
+            .config
+            .request(method, path)
             .header("Content-Type", "application/json")
-            .body(Body::Bytes(body.unwrap_or_default()));
-        let request = match request {
-            Ok(request) => request,
-            Err(error) => {
-                return Reply {
-                    status: None,
-                    body: String::new(),
-                    error: Some(error.to_string()),
-                };
-            }
-        };
+            .body(Body::Bytes(body.unwrap_or_default()))
+            .map_err(ProviderError::request)?;
         let exchange = Exchange {
             mode: Mode::Unary,
-            observation: None,
             extensions: http::Extensions::new(),
         };
-        let opened = match self
-            .inner
-            .send(Encoded::new(request, Framing::Whole), exchange)
-            .await
-        {
-            Ok(opened) => opened,
-            Err(error) => {
-                return Reply {
-                    status: error.provider_response_status().map(|s| s.as_u16()),
-                    body: String::new(),
-                    error: Some(error.to_string()),
-                };
-            }
-        };
-        let mut frames = opened.frames;
+        let request = Encoded::new(request, Framing::Whole);
+        let mut frames = self.inner.send(request, exchange).await?.frames;
         let mut body = String::new();
-        while let Some(frame) = frames.next().await {
-            match frame {
-                Ok(frame) => body.push_str(&frame.as_str()),
-                Err(error) => {
-                    return Reply {
-                        status: error
-                            .provider_response_status()
-                            .map(|status| status.as_u16()),
-                        body: error
-                            .provider_response_body()
-                            .unwrap_or_default()
-                            .to_owned(),
-                        error: Some(error.to_string()),
-                    };
-                }
-            }
+        while let Some(frame) = frames.next_frame().await {
+            body.push_str(&frame?.as_str());
         }
-        Reply {
-            status: None,
-            body,
-            error: None,
-        }
+        Ok(body)
     }
 
     async fn delete(&self, lease: &Lease) {
-        let reply = self
-            .resource(
-                http::Method::DELETE,
-                &format!("/v1beta/{}", lease.name),
-                None,
-            )
-            .await;
-        if reply.error.is_some() && reply.status != Some(403) && reply.status != Some(404) {
-            let status = reply.status.unwrap_or_default();
+        let path = format!("/v1beta/{}", lease.name);
+        let request = self.resource(http::Method::DELETE, &path, None);
+        let Ok(reply) = timeout(DELETE_TIMEOUT, request).await else {
+            tracing::warn!(target: "gemini.cache", name = %lease.name, "cache delete timed out");
+            return;
+        };
+        if let Err(error) = reply
+            && !gone(&error)
+        {
+            let status = error.provider_response_status().map_or(0, |s| s.as_u16());
             tracing::warn!(target: "gemini.cache", name = %lease.name, status, "cache delete failed");
+            return;
         }
         self.book.retired(lease);
     }
 
-    async fn extend(&self, lease: &Lease, ttl_secs: u64) {
+    /// Extend `lease`. Returns whether it can still be read.
+    async fn extend(&self, lease: &Lease, ttl_secs: u64) -> bool {
         let body = format!("{{\"ttl\":\"{ttl_secs}s\"}}").into_bytes();
         let reply = self
             .resource(
@@ -218,23 +177,40 @@ where
                 Some(body),
             )
             .await;
-        if reply.error.is_none() {
-            self.book.extended(lease, ttl_secs);
+        if let Err(error) = reply {
+            if gone(&error) && self.book.owns(lease) {
+                self.book.lost(lease);
+            }
+            return self.book.owns(lease);
         }
+        let owned = self.book.extended(lease, ttl_secs);
+        if !owned {
+            self.delete(lease).await;
+        }
+        owned
     }
 
-    /// Create the cache `create` describes, unless one already exists for
-    /// its digest. Returns the lease to read.
+    /// Create the cache `create` describes, unless a live one already exists
+    /// for its digest or the book closed since `plan`. Returns the lease to
+    /// read. One that lands after a close stays in the book for a close to
+    /// delete, and is not read.
     async fn create(
         &self,
         model: &str,
         parsed: &Parsed,
         create: &Create,
-        line: &str,
-        coverable: u64,
+        plan: &Plan,
     ) -> Option<Lease> {
         let _single = self.book.create.lock().await;
-        if let Some(existing) = self.book.book().leases.get(&create.digest).cloned() {
+        if self.book.book().closes != plan.closes {
+            return None;
+        }
+        // Checked again under the lock: another request may have created it,
+        // or the one the plan saw may have expired while this one waited.
+        let existing = self.book.book().leases.get(&create.digest).cloned();
+        if let Some(existing) = existing
+            && existing.live_at(self.book.now())
+        {
             return Some(existing);
         }
         let display_name = format!(
@@ -246,23 +222,27 @@ where
         let reply = self
             .resource(http::Method::POST, "/v1beta/cachedContents", Some(body))
             .await;
-        if reply.error.is_some() {
-            #[derive(Deserialize)]
-            struct Envelope {
-                error: ErrorBody,
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                #[derive(Deserialize)]
+                struct Envelope {
+                    error: ErrorBody,
+                }
+                #[derive(Deserialize)]
+                struct ErrorBody {
+                    message: String,
+                }
+                let message = error
+                    .provider_response_body()
+                    .and_then(|body| known(classify_untyped_line::<Envelope>(body.as_bytes())))
+                    .map_or_else(|| error.to_string(), |envelope| envelope.error.message);
+                let status = error.provider_response_status().map(|s| s.as_u16());
+                self.book
+                    .create_failed(&plan.line, plan.coverable, status, message);
+                return None;
             }
-            #[derive(Deserialize)]
-            struct ErrorBody {
-                message: String,
-            }
-            let message = known(classify_untyped_line::<Envelope>(reply.body.as_bytes()))
-                .map(|envelope| envelope.error.message)
-                .or(reply.error)
-                .unwrap_or_default();
-            self.book
-                .create_failed(line, coverable, reply.status, message);
-            return None;
-        }
+        };
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Resource {
@@ -276,14 +256,18 @@ where
             #[serde(default)]
             total_token_count: u64,
         }
-        let resource = known(classify_untyped_line::<Resource>(reply.body.as_bytes()))?;
+        let resource = known(classify_untyped_line::<Resource>(reply.as_bytes()))?;
         let tokens = resource
             .usage_metadata
             .map_or(0, |usage| usage.total_token_count);
-        Some(
-            self.book
-                .created(line, create, resource.name, tokens, model),
-        )
+        let lease = self
+            .book
+            .created(&plan.line, create, resource.name, tokens, model);
+        if self.book.book().closes != plan.closes {
+            tracing::warn!(target: "gemini.cache", name = %lease.name, "cache created during close");
+            return None;
+        }
+        Some(lease)
     }
 }
 
@@ -357,9 +341,7 @@ where
             let mut read = plan.read.clone();
             let mut line = plan.line.clone();
             if let Some(create) = &plan.create
-                && let Some(lease) = this
-                    .create(&model, &parsed, create, &plan.line, plan.coverable)
-                    .await
+                && let Some(lease) = this.create(&model, &parsed, create, &plan).await
             {
                 if let Some(replaced) = &create.replaces
                     && replaced.name != lease.name
@@ -373,41 +355,48 @@ where
             }
             if let Some((lease, ttl_secs)) = &plan.extend
                 && read.as_ref().is_some_and(|read| read.name == lease.name)
+                && !this.extend(lease, *ttl_secs).await
             {
-                this.extend(lease, *ttl_secs).await;
+                read = None;
             }
 
             // A request that reads a cache keeps the encoded one to resend
             // inline; any other goes out as encoded.
-            let (sent, inline) = match read.as_ref().and_then(|lease| stripped(&parsed, lease)) {
-                Some(body) => (with_body(&payload, body)?, Some(payload)),
-                None => {
-                    read = None;
-                    (payload, None)
+            let cached = read.and_then(|lease| Some((stripped(&parsed, &lease)?, lease)));
+            let (opened, read_name) = match cached {
+                None => (this.inner.send(payload, exchange).await?, None),
+                Some((body, lease)) => {
+                    let (parts, original) = payload.request.into_parts();
+                    let request = http::Request::from_parts(parts.clone(), Body::Bytes(body));
+                    let sent = Encoded { request, ..payload };
+                    // How the read starts: a failed opening, or its first frame.
+                    let start = async {
+                        let mut opened = this.inner.send(sent, exchange.clone()).await?;
+                        let first = opened.frames.next_frame().await;
+                        Ok::<_, ProviderError>((first, opened))
+                    };
+                    match start.await {
+                        Err(error) | Ok((Some(Err(error)), _))
+                            if error.provider_response_status()
+                                == Some(http::StatusCode::FORBIDDEN) =>
+                        {
+                            // Deleted elsewhere or expired early: forget it and send inline, once.
+                            this.book.lost(&lease);
+                            let request = http::Request::from_parts(parts, original);
+                            let inline = Encoded { request, ..payload };
+                            (this.inner.send(inline, exchange).await?, None)
+                        }
+                        Err(error) => return Err(error),
+                        Ok((first, opened)) => {
+                            this.book.touched(&lease);
+                            let frames = |rest| futures::stream::iter(first).chain(rest);
+                            (opened.map_frames(frames), Some(lease.name))
+                        }
+                    }
                 }
             };
-            let mut opened: Opened<WireFrame> = this.inner.send(sent, exchange.clone()).await?;
-            if let Some(lease) = read.clone() {
-                let first = opened.frames.next().await;
-                let forbidden = matches!(
-                    &first,
-                    Some(Err(error)) if error.provider_response_status() == Some(http::StatusCode::FORBIDDEN)
-                );
-                if let (true, Some(inline)) = (forbidden, inline) {
-                    // Deleted elsewhere or expired early: forget it and send inline, once.
-                    this.book.lost(&lease);
-                    read = None;
-                    opened = this.inner.send(inline, exchange).await?;
-                } else {
-                    this.book.touched(&lease);
-                    let rest =
-                        std::mem::replace(&mut opened.frames, Box::pin(futures::stream::empty()));
-                    opened.frames = Box::pin(futures::stream::iter(first).chain(rest));
-                }
-            }
 
             let book = this.book.clone();
-            let read_name = read.map(|lease| lease.name);
             let coverable = plan.coverable;
             Ok(opened.map_frames(move |frames| {
                 frames.inspect(move |frame| {

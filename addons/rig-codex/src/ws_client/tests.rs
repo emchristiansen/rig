@@ -2,7 +2,7 @@ use super::*;
 
 struct ConnectionWithoutCapabilities;
 
-impl rig_http::ws_client::WebSocketConnection for ConnectionWithoutCapabilities {
+impl WebSocketConnection for ConnectionWithoutCapabilities {
     fn send(&mut self, _frame: Frame) -> WasmBoxedFuture<'_, Result<()>> {
         Box::pin(std::future::ready(Ok(())))
     }
@@ -16,15 +16,13 @@ impl rig_http::ws_client::WebSocketConnection for ConnectionWithoutCapabilities 
     }
 }
 
-impl WebSocketConnection for ConnectionWithoutCapabilities {}
-
 async fn assert_unsupported_capabilities(mut connection: impl WebSocketConnection) {
     let ready_error = connection
         .recv_ready()
         .await
         .expect_err("an omitted ready-read capability must refuse");
     match &ready_error {
-        Error::Instance(inner) => assert_eq!(
+        Error::Permanent(inner) => assert_eq!(
             inner.downcast_ref::<UnsupportedCapability>(),
             Some(&UnsupportedCapability {
                 capability: "recv_ready",
@@ -40,7 +38,7 @@ async fn assert_unsupported_capabilities(mut connection: impl WebSocketConnectio
         .await
         .expect_err("an omitted flush capability must refuse");
     match &flush_error {
-        Error::Instance(inner) => assert_eq!(
+        Error::Permanent(inner) => assert_eq!(
             inner.downcast_ref::<UnsupportedCapability>(),
             Some(&UnsupportedCapability {
                 capability: "flush",
@@ -68,7 +66,7 @@ struct ConnectionWithCapabilities {
     flush_results: std::vec::IntoIter<Result<()>>,
 }
 
-impl rig_http::ws_client::WebSocketConnection for ConnectionWithCapabilities {
+impl WebSocketConnection for ConnectionWithCapabilities {
     fn send(&mut self, _frame: Frame) -> WasmBoxedFuture<'_, Result<()>> {
         Box::pin(std::future::ready(Ok(())))
     }
@@ -80,9 +78,6 @@ impl rig_http::ws_client::WebSocketConnection for ConnectionWithCapabilities {
     fn close(&mut self, _frame: Option<CloseFrame>) -> WasmBoxedFuture<'_, Result<()>> {
         Box::pin(std::future::ready(Ok(())))
     }
-}
-
-impl WebSocketConnection for ConnectionWithCapabilities {
     fn recv_ready(&mut self) -> WasmBoxedFuture<'_, Result<ReadyFrame>> {
         Box::pin(std::future::ready(self.ready_results.next().expect(
             "every ready read must consume its override's next result",
@@ -106,7 +101,7 @@ async fn boxed_connection_forwards_every_ready_outcome_and_errors() {
         ReadyFrame::Ended,
     ];
     let mut ready_results: Vec<_> = outcomes.iter().cloned().map(Ok).collect();
-    ready_results.push(Err(Error::instance(std::io::Error::from(
+    ready_results.push(Err(Error::transient(std::io::Error::from(
         std::io::ErrorKind::ConnectionReset,
     ))));
     let mut connection: BoxedWebSocketConnection = Box::new(ConnectionWithCapabilities {
@@ -127,7 +122,7 @@ async fn boxed_connection_forwards_every_ready_outcome_and_errors() {
         .await
         .expect_err("the override's ready-read error must survive boxing");
     match error {
-        Error::Instance(inner) => assert_eq!(
+        Error::Transient(inner) => assert_eq!(
             inner
                 .downcast_ref::<std::io::Error>()
                 .expect("the override's concrete error type must survive")

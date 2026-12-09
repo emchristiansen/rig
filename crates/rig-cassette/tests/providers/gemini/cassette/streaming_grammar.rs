@@ -5,7 +5,7 @@
 //! traffic, not synthetic chunks.
 //!
 //! Re-record with:
-//! `RIG_PROVIDER_TEST_MODE=record GEMINI_API_KEY=... cargo test --test gemini streaming_grammar -- --test-threads=1`
+//! `RIG_PROVIDER_TEST_MODE=record GEMINI_API_KEY=... cargo test -p rig-cassette --all-features --test integration gemini::cassette::streaming_grammar -- --test-threads=1`
 //!
 //! Cassette IDs are scrub placeholders; assertions derive expected IDs from
 //! the recorded turn and never mint literal IDs.
@@ -16,9 +16,7 @@ use rig::completion::{CompletionResponse, Effort};
 use rig::message::{AssistantContent, Reasoning, ToolCall, ToolResultContent, UserContent};
 use rig::message::{Message, ToolChoice};
 use rig::providers::gemini;
-use rig::providers::gemini::extension::{
-    GeminiExt, GeminiOptions, InteractionStatus, InteractionsOptions, ThinkingSummaries,
-};
+use rig::providers::gemini::extension::{InteractionStatus, ThinkingSummaries, reply};
 use rig::streaming::Item;
 use rig::streaming::StreamEvent;
 
@@ -79,7 +77,7 @@ async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> StreamRun
 
     run.choice = response.choice.clone();
     // The shared lifecycle validator runs over every recorded turn this
-    // suite drains (#2258 C1).
+    // suite drains.
     rig_core::test_utils::streaming_conformance::assert_valid_event_stream(&raw_items, &run.choice);
     run.response = Some(response.clone());
     run
@@ -203,7 +201,7 @@ async fn parallel_function_calls_stay_distinct() {
 /// one recorded exchange, asserted through the normalized conversion.
 #[tokio::test]
 async fn interactions_requires_action_roundtrip() {
-    super::super::support::with_gemini_interactions_cassette(
+    super::super::support::with_gemini_cassette(
         "streaming_grammar/interactions_requires_action",
         |client| async move {
             let model = client.interactions("gemini-3-flash-preview");
@@ -215,7 +213,7 @@ async fn interactions_requires_action_roundtrip() {
                         .preamble(ORDERED_TOOL_STREAM_PREAMBLE.to_string())
                         .tool(tool)
                         .tool_choice(ToolChoice::Required)
-                        .provider_option(GeminiOptions::new().store(true)),
+                        .opt(gemini::extension::STORE, true),
                 )
                 .await
                 .expect("tool-required interaction should succeed");
@@ -223,17 +221,18 @@ async fn interactions_requires_action_roundtrip() {
             // The wire status transition under test, read from the typed
             // extras of the interaction resource the reply is; the fold is
             // the other view of it.
-            let interaction = raw
-                .extras::<GeminiExt>()
-                .expect("a Gemini reply")
-                .expect("the extras read the interaction resource");
+            let status = raw
+                .extra(reply::STATUS)
+                .expect("the status reads the interaction resource");
             assert_eq!(
-                interaction.status,
+                status,
                 Some(InteractionStatus::RequiresAction),
-                "declared client tool should leave the interaction in requires_action, got {:?}",
-                interaction.status
+                "declared client tool should leave the interaction in requires_action, got {status:?}",
             );
-            let interaction_id = interaction.id.unwrap_or_default();
+            let interaction_id = raw
+                .extra(reply::ID)
+                .expect("the id reads the interaction resource")
+                .unwrap_or_default();
             assert!(!interaction_id.is_empty(), "expected an interaction id");
 
             let normalized = raw;
@@ -272,9 +271,7 @@ async fn interactions_requires_action_roundtrip() {
                         tool_call.function.name.clone(),
                         vec![ToolResultContent::text(ALPHA_SIGNAL_OUTPUT)],
                     )))
-                    .provider_option(GeminiOptions::new().interactions(
-                        InteractionsOptions::new().previous_interaction_id(interaction_id),
-                    )),
+                    .opt(gemini::extension::PREVIOUS_INTERACTION_ID, interaction_id),
                 )
                 .await
                 .expect("tool-result follow-up should succeed");
@@ -304,10 +301,10 @@ async fn interactions_requires_action_roundtrip() {
 /// signature the wire delivered must survive into the aggregated choice.
 ///
 /// Re-record with:
-/// `RIG_PROVIDER_TEST_MODE=record GEMINI_API_KEY=... cargo test --test gemini interactions_signature_without_summaries -- --test-threads=1`
+/// `RIG_PROVIDER_TEST_MODE=record GEMINI_API_KEY=... cargo test -p rig-cassette --all-features --test integration gemini::cassette::streaming_grammar::interactions_signature_without_summaries -- --test-threads=1`
 #[tokio::test]
 async fn interactions_signature_without_summaries_never_fabricates_an_empty_sibling() {
-    super::super::support::with_gemini_interactions_cassette(
+    super::super::support::with_gemini_cassette(
         "streaming_grammar/interactions_signature_without_summaries",
         |client| async move {
             let model = client.interactions("gemini-3-flash-preview");
@@ -316,9 +313,11 @@ async fn interactions_signature_without_summaries_never_fabricates_an_empty_sibl
                      Think it through, then answer with just the number.",
             )
             .reasoning(Effort::Medium)
-            .provider_option(GeminiOptions::new().store(true).interactions(
-                InteractionsOptions::new().thinking_summaries(ThinkingSummaries::None),
-            ));
+            .opt(gemini::extension::STORE, true)
+            .opt(
+                gemini::extension::THINKING_SUMMARIES,
+                ThinkingSummaries::None,
+            );
             let run = drain_stream(model.stream(request).expect("stream should start")).await;
 
             assert!(!run.text.trim().is_empty(), "turn should produce text");

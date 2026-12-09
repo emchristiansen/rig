@@ -17,13 +17,15 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::completion::{Cost, FinishReason, Usage};
+use super::IncompleteReason;
+use crate::completion::{FinishReason, ResponseError, Usage};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
 use crate::json_utils::remove_preserving_order;
 use crate::message::{Source, SourceLocation};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
+use crate::providers::openai::wire::chat::reported;
 use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 
 /// Whether `kind` is a Responses event type this decoder reads. A frame of
@@ -64,6 +66,24 @@ pub(crate) fn is_lifecycle_event(kind: &str) -> bool {
         kind.strip_prefix("response."),
         Some("created" | "queued" | "in_progress" | "completed" | "failed" | "incomplete")
     )
+}
+
+/// The status a terminal lifecycle event of `kind` gives its response, whose
+/// body `stated`: `response.incomplete` and `response.failed` name theirs,
+/// and `response.completed` keeps a terminal `incomplete`, `failed` or
+/// `cancelled` its body states and is otherwise `completed`.
+fn terminal_status(kind: &str, stated: Option<&str>) -> Option<&'static str> {
+    match kind {
+        "response.completed" => match stated {
+            Some("incomplete") => Some("incomplete"),
+            Some("failed") => Some("failed"),
+            Some("cancelled") => Some("cancelled"),
+            _ => Some("completed"),
+        },
+        "response.incomplete" => Some("incomplete"),
+        "response.failed" => Some("failed"),
+        _ => None,
+    }
 }
 
 /// A classified Responses payload.
@@ -257,16 +277,19 @@ fn stating(mut item: Value, kind: Kind, text: &str) -> Value {
     item
 }
 
-/// The provider's own words for a failed or cancelled response.
-fn provider_message(response: &Value, fallback: &str) -> String {
-    let parts: Vec<&str> = ["/error/code", "/error/message"]
-        .iter()
-        .filter_map(|pointer| response.at(pointer).and_then(Value::as_str))
-        .collect();
-    if parts.is_empty() {
-        fallback.to_owned()
-    } else {
-        parts.join(": ")
+/// The provider's own report of a failed or cancelled response: its
+/// `error.code`, and its `error.message`, else `fallback`.
+fn provider_message(response: &Value, fallback: &str) -> ResponseError {
+    let text = |pointer: &str| {
+        response
+            .at(pointer)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+    };
+    let message = text("/error/message").unwrap_or(fallback);
+    match text("/error/code") {
+        Some(code) => ResponseError::coded(code, message),
+        None => ResponseError::new(message),
     }
 }
 
@@ -274,29 +297,28 @@ fn provider_message(response: &Value, fallback: &str) -> String {
 /// without a status ended with a stop. A status that is
 /// not a documented end, including one still `queued` or `in_progress`, is
 /// a failed turn.
-pub(crate) fn finish_reason_of(response: &Value) -> (FinishReason, Option<String>) {
-    let reason = response
-        .at("/incomplete_details/reason")
-        .and_then(Value::as_str)
-        .filter(|reason| !reason.is_empty());
-    let other = |reason: &str, error: String| (FinishReason::Other(reason.to_owned()), Some(error));
+pub(crate) fn finish_reason_of(response: &Value) -> (FinishReason, Option<ResponseError>) {
+    let reason = IncompleteReason::of(
+        response
+            .at("/incomplete_details/reason")
+            .and_then(Value::as_str),
+    );
+    let other =
+        |reason: &str, error: String| (FinishReason::Other(reason.to_owned()), Some(error.into()));
     match response.str("status") {
         None | Some("completed") => (FinishReason::Stop, None),
         Some("incomplete") => match reason {
-            Some("max_output_tokens") => (FinishReason::Length, None),
-            Some("content_filter") => (FinishReason::ContentFilter, None),
-            Some(reason) => other(
-                &format!("incomplete: {reason}"),
-                format!("Response incomplete: {reason}"),
-            ),
+            Some(IncompleteReason::MaxOutputTokens) => (FinishReason::Length, None),
+            Some(IncompleteReason::ContentFilter) => (FinishReason::ContentFilter, None),
+            Some(reason) => other(reason.as_str(), format!("Response incomplete: {reason}")),
             None => other(
                 "incomplete",
                 "Response incomplete without a provider reason".to_owned(),
             ),
         },
-        Some(status @ ("failed" | "cancelled")) => other(
-            status,
-            provider_message(response, &format!("Response {status}")),
+        Some(status @ ("failed" | "cancelled")) => (
+            FinishReason::Other(status.to_owned()),
+            Some(provider_message(response, &format!("Response {status}"))),
         ),
         Some(status @ ("queued" | "in_progress")) => {
             other(status, format!("Response ended while {status}"))
@@ -321,20 +343,7 @@ pub(crate) fn usage_of(usage: &Value) -> Usage {
         reasoning_tokens: count("/output_tokens_details/reasoning_tokens"),
         ..Usage::default()
     }
-    .cost(reported_cost(usage))
-}
-
-/// xAI cost ticks per USD.
-const TICKS_PER_USD: f64 = 1e10;
-
-/// The total a `usage` value reports in USD: xAI's integer
-/// `cost_in_usd_ticks`, or OpenRouter's `cost` in credits of one USD.
-fn reported_cost(usage: &Value) -> Option<Cost> {
-    let total = match usage.u64("cost_in_usd_ticks") {
-        Some(ticks) => ticks as f64 / TICKS_PER_USD,
-        None => usage.f64("cost").filter(|cost| cost.is_finite())?,
-    };
-    Some(Cost::from_total(total))
+    .cost(reported::cost(Some(usage), &serde_json::Map::new()))
 }
 
 /// The citations a message item's `output_text` parts state, in part order.
@@ -602,7 +611,8 @@ impl ResponsesDecoder {
     }
 
     /// The item at `slot` is done: it merges into what streamed and becomes
-    /// the block's native.
+    /// the block's native. A call the item states `incomplete`, as one the
+    /// output limit cut, closes as never stated complete.
     fn done(
         &mut self,
         slot: usize,
@@ -619,6 +629,7 @@ impl ResponsesDecoder {
         let at = done.at;
         let mut item = item;
         let mut nameless = false;
+        let incomplete = done.kind == Kind::Call && item.str("status") == Some("incomplete");
         match done.kind {
             Kind::Call => {
                 nameless = !done.titled && item.str("name").is_none_or(str::is_empty);
@@ -665,10 +676,14 @@ impl ResponsesDecoder {
             self.held.push(at);
             return Ok(());
         }
-        out.finish(at)?;
+        if incomplete {
+            out.close(at)?;
+        } else {
+            out.finish(at)?;
+        }
         // The writer drops a call with no name, so the reasoning it held
         // has no item to go with.
-        self.release(!nameless, out)
+        self.release(!nameless && !incomplete, out)
     }
 
     /// Write one output-item event into the reply.
@@ -954,7 +969,7 @@ fn output_index(frame: &Value) -> Result<Option<usize>, ProviderError> {
         .transpose()
 }
 
-impl<'id> Decoder<'id, Completion> for ResponsesDecoder {
+impl Decoder<Completion> for ResponsesDecoder {
     type Event = ResponsesEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ResponsesEvent> {
@@ -964,7 +979,7 @@ impl<'id> Decoder<'id, Completion> for ResponsesDecoder {
     fn decode(
         &mut self,
         event: ResponsesEvent,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         // A terminal may state items the stream never announced; they take
         // their place by output index.
@@ -976,18 +991,19 @@ impl<'id> Decoder<'id, Completion> for ResponsesDecoder {
                 raw,
             } => match kind.as_str() {
                 // `response.incomplete` is a genuine terminal that keeps the
-                // partial output and usage. It is incomplete whatever its
-                // `status` says, where pi reads a missing status as a stop.
+                // partial output and usage. Each terminal has the status
+                // `terminal_status` gives it, as the document does.
                 "response.completed" | "response.incomplete" => {
                     let mut response = frame
                         .as_object_mut()
                         .and_then(|frame| remove_preserving_order(frame, "response"))
                         .filter(Value::is_object)
                         .unwrap_or_else(|| json!({}));
-                    if let (true, Some(fields)) =
-                        (kind == "response.incomplete", response.as_object_mut())
+                    let stated = response.get("status").and_then(Value::as_str);
+                    if let Some(status) = terminal_status(&kind, stated)
+                        && let Some(fields) = response.as_object_mut()
                     {
-                        fields.insert("status".to_owned(), json!("incomplete"));
+                        fields.insert("status".to_owned(), Value::from(status));
                     }
                     self.finish(response, out)
                 }
@@ -1001,6 +1017,20 @@ impl<'id> Decoder<'id, Completion> for ResponsesDecoder {
                     Ok(Flow::More)
                 }
             },
+            // A whole body that failed with the provider's error and produced
+            // no output is that error, as a stream's `response.failed` is. A
+            // failed body that did produce output folds into a failed reply so
+            // history conformance can keep or drop it explicitly.
+            ResponsesEvent::Whole(body)
+                if body.str("status") == Some("failed")
+                    && body.get("error").is_some_and(|error| !error.is_null())
+                    && body
+                        .get("output")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty) =>
+            {
+                Err(ProviderError::from_provider_body(body.to_string()))
+            }
             // The unary reply is the terminal response with no stream before it.
             ResponsesEvent::Whole(body) => self.finish(body, out),
             ResponsesEvent::Failure(raw) => Err(ProviderError::from_provider_body(raw)),

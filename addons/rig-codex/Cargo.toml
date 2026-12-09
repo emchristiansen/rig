@@ -16,8 +16,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 workspace = true
 
 [dependencies]
-rig-core = { path = "../../crates/rig-core", version = "0.46.0", default-features = false, features = ["websocket"] }
-rig-http = { path = "../../crates/rig-http", version = "0.46.0", features = ["websocket"] }
+rig-core = { path = "../../crates/rig-core", version = "0.47.2", default-features = false }
+rig-http = { path = "../../crates/rig-http", version = "0.47.2" }
 bytes = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
@@ -36,7 +36,7 @@ zstd = { version = "0.13", optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-rig-http = { path = "../../crates/rig-http", version = "0.46.0", features = ["test-utils", "websocket"] }
+rig-http = { path = "../../crates/rig-http", version = "0.47.2", features = ["test-utils"] }
 tokio = { workspace = true, features = ["full"] }
 tokio-tungstenite = { workspace = true, features = ["handshake"] }
 

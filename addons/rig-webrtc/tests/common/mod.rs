@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use rig_webrtc::{LivePeer, LivePeerBuilder, OPUS_CLOCK_RATE, OPUS_PAYLOAD_TYPE, PeerEvent};
+use rig_live_webrtc::{LivePeer, LivePeerBuilder, OPUS_CLOCK_RATE, OPUS_PAYLOAD_TYPE, PeerEvent};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,

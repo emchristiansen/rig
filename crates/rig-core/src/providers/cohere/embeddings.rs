@@ -10,6 +10,7 @@
 
 use crate::error::{EncodeError, ProviderError};
 use crate::operation::{Embedding, ImageEmbedding};
+use crate::providers::internal::credential_header;
 use crate::providers::internal::wire::classify_reply_or_message_envelope;
 use crate::wire::{Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -65,12 +66,12 @@ impl CohereConfig {
 
     /// One request, authenticated and typed as JSON.
     pub(super) fn post(&self, path: &str) -> http::request::Builder {
-        http::Request::post(format!("{}{path}", self.base_url))
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(
-                http::header::AUTHORIZATION,
-                format!("Bearer {}", self.api_key.expose()),
-            )
+        credential_header(
+            http::Request::post(format!("{}{path}", self.base_url))
+                .header(http::header::CONTENT_TYPE, "application/json"),
+            "authorization",
+            &format!("Bearer {}", self.api_key.expose()),
+        )
     }
 }
 
@@ -111,7 +112,7 @@ impl Wire for Embeddings {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = Result<EmbeddingResponse, String>;
-    type Decoder<'id> = DocumentDecoder<Embedding, Self::Event>;
+    type Decoder = DocumentDecoder<Embedding, Self::Event>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -134,7 +135,7 @@ impl Wire for Embeddings {
     }
 
     /// The vectors, or the error envelope Cohere can answer a **200** with.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),
             |reply| {
@@ -165,7 +166,7 @@ impl Wire for ImageEmbeddings {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = Result<ImageEmbeddingResponse, String>;
-    type Decoder<'id> = DocumentDecoder<ImageEmbedding, Self::Event>;
+    type Decoder = DocumentDecoder<ImageEmbedding, Self::Event>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -198,7 +199,7 @@ impl Wire for ImageEmbeddings {
     }
 
     /// The vector, or the error envelope Cohere can answer a **200** with.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),
             |reply| {
@@ -235,7 +236,6 @@ fn usage_of(meta: Option<&Meta>) -> crate::completion::Usage {
 pub struct EmbeddingResponse {
     pub id: String,
     pub embeddings: Vec<Vec<f64>>,
-    #[serde(default)]
     pub meta: Option<Meta>,
 }
 
@@ -267,10 +267,8 @@ pub struct BilledUnits {
 /// Cohere Embed v3 accepts a single image per call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageEmbeddingResponse {
-    #[serde(default)]
     pub id: Option<String>,
     pub embeddings: FloatEmbeddings,
-    #[serde(default)]
     pub meta: Option<Meta>,
 }
 

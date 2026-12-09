@@ -2,7 +2,9 @@
 //! sessions, or the entries of one agent's conversation, in a plain
 //! [`Picker`] that [`SessionPickerPlugin`] fills in place as items are
 //! read off the main thread, newest first, and previews the highlighted item
-//! ([`PickPreview`]). A plugin opens one with its
+//! ([`PickPreview`]). `/resume` and `/fork at` are this view; a program
+//! without Bevy reads the same with `Home::saved_sessions`,
+//! `SessionMeta::read` and `read_conversation`. A plugin opens one with its
 //! own source, filter, labels and command:
 //!
 //! ```no_run
@@ -78,8 +80,8 @@ impl SessionEntry {
             ms => Ok(UNIX_EPOCH + Duration::from_millis(ms)),
         };
         Self {
-            name: dir.name(),
-            directory: dir.working_directory(),
+            name: dir.name().ok().flatten(),
+            directory: dir.working_directory().ok().flatten(),
             updated: updated.unwrap_or(UNIX_EPOCH),
             running: dir.runs_elsewhere(),
             meta,
@@ -152,7 +154,7 @@ fn compact(path: &Path) -> String {
 }
 
 /// `path` with the home directory shown as `~`.
-fn tilde(path: &Path) -> String {
+pub(crate) fn tilde(path: &Path) -> String {
     match std::env::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~{}{}", path::MAIN_SEPARATOR, rest.display()),
@@ -198,9 +200,10 @@ impl Default for SessionPicker {
 }
 
 /// What a [`SessionPicker`] lists.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SessionSource {
     /// The saved sessions of this home.
+    #[default]
     Saved,
     /// These sessions.
     Sessions(Vec<SessionId>),
@@ -254,10 +257,10 @@ impl SessionFilter {
 
 /// What a [`SessionPicker`] read so far, on its entity, and what each of
 /// its picker's items names.
-#[derive(Component)]
+#[derive(Component, Default)]
 struct SessionView {
     /// Where the sessions it reads are.
-    home: Home,
+    home: Option<Home>,
     /// The source it read, to start again when the picker's changes.
     source: Option<SessionSource>,
     /// The sessions read, newest first (one for entries).
@@ -274,22 +277,6 @@ struct SessionView {
     previews: Vec<(SessionPicked, PickPreview)>,
     /// What is being previewed, and the task reading it.
     previewing: Option<(SessionPicked, Entity)>,
-}
-
-impl Default for SessionView {
-    fn default() -> Self {
-        Self {
-            home: Home::at(PathBuf::new()),
-            source: None,
-            sessions: Vec::new(),
-            agent: String::new(),
-            conversation: None,
-            failed: None,
-            shown: Vec::new(),
-            previews: Vec::new(),
-            previewing: None,
-        }
-    }
 }
 
 /// What one task read for a [`SessionPicker`].
@@ -435,7 +422,7 @@ fn start(
         commands.entity(entity).despawn_related::<Reading>();
         let opener = sessions.opener();
         *view = SessionView {
-            home: opener.home.clone(),
+            home: Some(opener.home.clone()),
             source: Some(picker.source.clone()),
             ..SessionView::default()
         };
@@ -537,24 +524,26 @@ fn fill_one(
     let this =
         |session: &SessionEntry| paths.and_then(|paths| paths.id()).as_ref() == Some(&session.id);
     let named = |session: &SessionEntry| (!this(session)).then(|| session.id.clone());
+    let home = view
+        .home
+        .clone()
+        .unwrap_or_else(|| Home::at(PathBuf::new()));
     let dir = |session: &SessionEntry| match paths {
         Some(paths) if this(session) => paths.0.clone(),
-        _ => view.home.session(&session.id),
+        Some(_) | None => home.session(&session.id),
     };
-    let mut made: Vec<(PickItem, SessionPicked, SessionDir)> = Vec::new();
+    let (mut new, mut shown_items) = (Vec::new(), Vec::new());
     let mut push = |(label, detail, more): Shown, picked: SessionPicked, at: SessionDir| {
         let command = placeholders(&picker.command, &picked, paths);
-        made.push((
-            PickItem {
-                label,
-                command,
-                detail,
-                more,
-                checked: false,
-            },
-            picked,
-            at,
-        ));
+        new.push(PickItem {
+            label,
+            command,
+            detail,
+            more,
+            checked: false,
+            parent: None,
+        });
+        shown_items.push((picked, at));
     };
     let session = view.sessions.first();
     match (&view.conversation, session) {
@@ -589,14 +578,10 @@ fn fill_one(
             }
         }
     }
-    let new: Vec<PickItem> = made.iter().map(|(item, ..)| item.clone()).collect();
     if items.items != new {
         items.items = new;
     }
-    view.shown = made
-        .into_iter()
-        .map(|(_, picked, at)| (picked, at))
-        .collect();
+    view.shown = shown_items;
     if let Some(why) = &view.failed {
         let body = format!("Could not read it: {why}");
         if items.body != body {
@@ -748,7 +733,7 @@ fn picked(pick: On<Pick>, mut pickers: Query<(&SessionView, &mut SessionPicked)>
 }
 
 /// Fills and previews every [`SessionPicker`]. A plugin that shows one
-/// adds it, unless `app.is_plugin_added::<SessionPickerPlugin>()`.
+/// calls `app.ensure_plugin(SessionPickerPlugin)`.
 #[derive(Default)]
 pub struct SessionPickerPlugin;
 

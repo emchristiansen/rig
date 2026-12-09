@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 
 use crate::{
-    effect::{Answered, EffectKind, HandlerDescriptor, family},
+    effect::{Answered, EffectKind, HandlerDescriptor},
     streaming::Relayed,
     tool::PublishedContext,
     wasm_compat::{WasmCompatSend, WasmCompatSync},
@@ -33,8 +33,6 @@ where
     M: Fn(Arc<PublishedContext>) -> F + WasmCompatSend + WasmCompatSync + 'static,
     F: FnMut(Relayed) -> Vec<Relayed> + WasmCompatSend + 'static,
 {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         let mut descriptor = self.inner.descriptor();
         descriptor.layers.insert(0, self.name.clone());
@@ -43,6 +41,10 @@ where
 
     fn key(&self) -> crate::effect::HandlerKey {
         self.inner.key().clone()
+    }
+
+    fn footprint(&self, kind: &EffectKind) -> Option<crate::tool::Touches> {
+        self.inner.footprint(kind)
     }
 
     fn check(&self, kind: &EffectKind) -> Vec<crate::completion::UnsupportedOption> {

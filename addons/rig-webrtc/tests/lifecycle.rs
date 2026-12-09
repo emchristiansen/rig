@@ -12,7 +12,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use common::{WAIT, connect, loopback_builder};
-use rig_webrtc::{LostEvents, PeerConnectionState, PeerError, PeerEvent};
+use rig_live_webrtc::{LostEvents, PeerConnectionState, PeerError, PeerEvent};
 
 /// A UDP port on 127.0.0.1 that nothing holds right now.
 fn free_udp_port() -> u16 {
@@ -42,7 +42,7 @@ fn udp_port_bound(port: u16) -> bool {
 const ICE_FAILURE: Duration = Duration::from_secs(45);
 
 /// Take events until the stream ends, which must happen within `bound`.
-async fn drain(peer: &rig_webrtc::LivePeer, bound: Duration) -> Vec<PeerEvent> {
+async fn drain(peer: &rig_live_webrtc::LivePeer, bound: Duration) -> Vec<PeerEvent> {
     let deadline = tokio::time::Instant::now() + bound;
     let mut events = Vec::new();
     loop {

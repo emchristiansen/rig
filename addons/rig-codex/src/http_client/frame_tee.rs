@@ -26,8 +26,8 @@
 //! when Rig's decoder refuses a frame, that frame is the newest one kept
 //! ([`RetainedFrames::last`]), at any capacity.
 //!
-//! Only a reply the driver streams is cut. It streams a reply of status 200
-//! and reads any other into its error, so a streamed reply of another
+//! Only a reply the driver streams is cut. It streams a reply of a success
+//! status and reads any other into its error, so a streamed reply of another
 //! status is handed on as the transport delivered it and none of it is
 //! kept: what the provider said is in Rig's error.
 //!
@@ -52,11 +52,11 @@
 use crate::error::FrameEvidence;
 use crate::frame_tee::{RetainedFrames, driver_streams, first_line};
 use bytes::Bytes;
-use futures::Stream;
+use futures::{Stream, stream};
+use rig_core::wire::Mode;
 use rig_http::http_client::framing::{Framer, Framing, WireFrame};
 use rig_http::http_client::{
-    BoxedStream, HttpClientExt, LazyBody, MultipartForm, Request, Response, Result,
-    StreamingResponse,
+    self, BoxedStream, HttpClientExt, Request, RequestBody, Response, Result,
 };
 use rig_http::wasm_compat::WasmCompatSend;
 use std::num::NonZeroUsize;
@@ -72,8 +72,8 @@ use std::task::{Context, Poll};
 /// streamed chunk that completes more than one frame is handed on as
 /// several chunks, one per frame. Requests are not kept.
 ///
-/// A streamed reply is cut only when its status is 200, the one status
-/// whose reply Rig's driver streams; a reply of any other status is handed
+/// A streamed reply is cut only when its status is a success, the statuses
+/// whose replies Rig's driver streams; a reply of any other status is handed
 /// on untouched and none of it is kept. A cut reply's frames are kept one
 /// at a time, so the store never
 /// holds more than its capacity of them, and when Rig's decoder refuses a
@@ -117,62 +117,20 @@ impl<H> HttpFrameTee<H> {
 }
 
 impl<H: HttpClientExt> HttpClientExt for HttpFrameTee<H> {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes>,
-        T: WasmCompatSend,
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
-    {
-        let sending = self.inner.send::<T, Bytes>(req);
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static {
+        let mode = req.extensions().get::<Mode>().copied();
+        let multipart = matches!(req.body(), RequestBody::Multipart(_));
+        let sending = self.inner.send(req);
         let frames = self.frames.clone();
         let framing = self.framing;
         async move {
             let (parts, body) = sending.await?.into_parts();
-            let body: LazyBody<U> = Box::pin(async move {
-                let bytes = body.await?;
-                let exact = std::str::from_utf8(&bytes).is_ok();
-                frames.keep_whole(
-                    framing
-                        .split(&bytes)
-                        .into_iter()
-                        .map(|frame| FrameEvidence::of_wire_frame(frame, exact)),
-                );
-                Ok(U::from(bytes))
-            });
-            Ok(Response::from_parts(parts, body))
-        }
-    }
-
-    fn send_multipart<U>(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
-    {
-        self.inner.send_multipart(req)
-    }
-
-    fn send_streaming<T>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        let sending = self.inner.send_streaming(req);
-        let frames = self.frames.clone();
-        let framing = self.framing;
-        async move {
-            let (parts, body) = sending.await?.into_parts();
-            // A reply the driver does not stream is not cut: its body goes
-            // into Rig's error, chunk for chunk as the transport gave it.
-            let body: BoxedStream = if driver_streams(parts.status) {
+            let body: BoxedStream = if multipart || !driver_streams(parts.status) {
+                body
+            } else if mode == Some(Mode::Streaming) {
                 Box::pin(TeedBody {
                     body,
                     pending: Bytes::new(),
@@ -181,7 +139,17 @@ impl<H: HttpClientExt> HttpClientExt for HttpFrameTee<H> {
                     frames,
                 })
             } else {
-                body
+                Box::pin(stream::once(async move {
+                    let bytes = http_client::read_all(body).await?;
+                    let exact = std::str::from_utf8(&bytes).is_ok();
+                    frames.keep_whole(
+                        framing
+                            .split(&bytes)
+                            .into_iter()
+                            .map(|frame| FrameEvidence::of_wire_frame(frame, exact)),
+                    );
+                    Ok(bytes)
+                }))
             };
             Ok(Response::from_parts(parts, body))
         }
@@ -285,7 +253,12 @@ impl TeedBody {
             end += line.len();
             let mut completed = false;
             for frame in framer.push(line) {
-                self.frames.keep(FrameEvidence::of_wire_frame(frame, exact));
+                // A frame past the framer's limit is no frame: Rig's driver,
+                // framing with the same limit, refuses it there, so there is
+                // nothing to keep, and the piece ends where the refusal is.
+                if let Ok(frame) = frame {
+                    self.frames.keep(FrameEvidence::of_wire_frame(frame, exact));
+                }
                 completed = true;
             }
             if completed {

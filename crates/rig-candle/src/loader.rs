@@ -1,7 +1,7 @@
 //! Artifact parsing and Candle weight loading.
 
 use std::collections::HashSet;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(test, not(target_family = "wasm")))]
 use std::sync::Arc;
 
 use candle_core::Device;
@@ -20,12 +20,12 @@ use crate::generation::GenerationConfig;
 #[cfg(target_family = "wasm")]
 use crate::profile::ModelArchitecture;
 use crate::profile::{
-    ArtifactFormat, ConversationProtocol, LoaderBackend, ValidatedProfile, definition_for,
-    validate_identity, validate_tokenizer_requirements,
+    ArtifactFormat, ConversationProtocol, ValidatedProfile, definition_for, validate_identity,
+    validate_tokenizer_requirements,
 };
-use crate::runtime::RuntimeDevice;
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::runtime::TestControl;
+use crate::runtime::{ConcurrencyGate, RuntimeDevice};
 use crate::validation::{
     ModelIdentity, Qwen3Config, detect_model_family, metadata_usize, resolve_stop_tokens,
     validate_checkpoint, validate_family_config, validate_gguf_metadata, validate_gguf_tensors,
@@ -41,8 +41,7 @@ pub(crate) struct LoadedModel {
     pub(crate) tokenizer: Tokenizer,
     pub(crate) profile: ValidatedProfile,
     pub(crate) generation: GenerationConfig,
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) concurrency: Arc<tokio::sync::Semaphore>,
+    pub(crate) concurrency: ConcurrencyGate,
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) test_control: Option<Arc<TestControl>>,
 }
@@ -57,15 +56,22 @@ struct PreparedModel {
     model_id: String,
     profile: ValidatedProfile,
     tokenizer: Tokenizer,
-    llama_config: Option<Config>,
-    qwen3_config: Option<Qwen3Config>,
+    backend: PreparedBackend,
+}
+
+/// The weight loader a prepared profile selected, with the configuration it
+/// loads from.
+enum PreparedBackend {
+    LlamaSafetensors(Config),
+    LlamaGguf(Config),
+    Qwen3Gguf(Qwen3Config),
 }
 
 pub(crate) fn load_model_with_family(
     artifacts: ModelArtifacts,
     selected_family: Option<ConversationProtocol>,
     generation: GenerationConfig,
-    _max_concurrent_requests: usize,
+    concurrency: ConcurrencyGate,
 ) -> Result<LoadedModel, CandleError> {
     let data = match artifacts {
         ModelArtifacts::Safetensors(data) => data,
@@ -78,7 +84,7 @@ pub(crate) fn load_model_with_family(
                 },
                 selected_family,
                 generation,
-                _max_concurrent_requests,
+                concurrency,
             );
         }
     };
@@ -86,15 +92,17 @@ pub(crate) fn load_model_with_family(
     require_nonempty(&data.tokenizer, "tokenizer")?;
     require_nonempty(&data.weights, "weights")?;
 
-    let mut prepared = prepare_model(
+    let prepared = prepare_model(
         &data.config,
         &data.tokenizer,
         selected_family,
         ArtifactFormat::Safetensors,
     )?;
-    let config = prepared.llama_config.take().ok_or_else(|| {
-        CandleError::Configuration("prepared Llama model omitted its configuration".to_string())
-    })?;
+    let PreparedBackend::LlamaSafetensors(config) = prepared.backend else {
+        return Err(CandleError::UnsupportedModelFamily(
+            "a GGUF profile cannot be loaded from safetensors artifacts".to_string(),
+        ));
+    };
 
     let runtime = RuntimeDevice::cpu();
     validate_checkpoint(&data.weights, &config)?;
@@ -119,8 +127,7 @@ pub(crate) fn load_model_with_family(
         tokenizer: prepared.tokenizer,
         profile: prepared.profile,
         generation,
-        #[cfg(not(target_family = "wasm"))]
-        concurrency: Arc::new(tokio::sync::Semaphore::new(_max_concurrent_requests)),
+        concurrency,
         #[cfg(all(test, not(target_family = "wasm")))]
         test_control: None,
     })
@@ -130,7 +137,7 @@ pub(crate) fn load_gguf_model(
     data: GgufModelData<'_>,
     selected_family: Option<ConversationProtocol>,
     generation: GenerationConfig,
-    _max_concurrent_requests: usize,
+    concurrency: ConcurrencyGate,
 ) -> Result<LoadedModel, CandleError> {
     require_nonempty(data.config, "config")?;
     require_nonempty(data.tokenizer, "tokenizer")?;
@@ -161,8 +168,7 @@ pub(crate) fn load_gguf_model(
         tokenizer: prepared.tokenizer,
         profile: prepared.profile,
         generation,
-        #[cfg(not(target_family = "wasm"))]
-        concurrency: Arc::new(tokio::sync::Semaphore::new(_max_concurrent_requests)),
+        concurrency,
         #[cfg(all(test, not(target_family = "wasm")))]
         test_control: None,
     })
@@ -220,8 +226,7 @@ fn prepare_model(
                 stop_tokens,
             )?,
             tokenizer,
-            llama_config: None,
-            qwen3_config: Some(config),
+            backend: PreparedBackend::Qwen3Gguf(config),
         });
     }
 
@@ -256,8 +261,10 @@ fn prepare_model(
             stop_tokens,
         )?,
         tokenizer,
-        llama_config: Some(config),
-        qwen3_config: None,
+        backend: match artifact_format {
+            ArtifactFormat::Safetensors => PreparedBackend::LlamaSafetensors(config),
+            ArtifactFormat::Gguf => PreparedBackend::LlamaGguf(config),
+        },
     })
 }
 
@@ -289,11 +296,12 @@ pub(crate) fn load_model(
     generation: GenerationConfig,
     max_concurrent_requests: usize,
 ) -> Result<LoadedModel, CandleError> {
+    let concurrency = ConcurrencyGate::new(max_concurrent_requests)?;
     load_model_with_family(
         ModelArtifacts::Safetensors(data),
         None,
         generation,
-        max_concurrent_requests,
+        concurrency,
     )
 }
 
@@ -350,32 +358,22 @@ fn load_gguf(
             requirements.quantization_version
         )));
     }
-    match prepared.profile.definition.loader {
-        LoaderBackend::LlamaGguf => {
-            let config = prepared.llama_config.as_ref().ok_or_else(|| {
-                CandleError::Configuration(
-                    "prepared Llama GGUF omitted its Llama configuration".to_string(),
-                )
-            })?;
+    match &prepared.backend {
+        PreparedBackend::LlamaGguf(config) => {
             validate_gguf_metadata(&content, config, &prepared.tokenizer, definition)?;
             validate_gguf_tensors(&content, config, definition)?;
             QuantizedLlama::from_gguf(content, &mut reader, device)
                 .map(LoadedWeights::QuantizedLlama)
                 .map_err(|error| CandleError::ModelLoading(error.to_string()))
         }
-        LoaderBackend::Qwen3Gguf => {
-            let config = prepared.qwen3_config.as_ref().ok_or_else(|| {
-                CandleError::Configuration(
-                    "prepared Qwen3 GGUF omitted its Qwen3 configuration".to_string(),
-                )
-            })?;
+        PreparedBackend::Qwen3Gguf(config) => {
             validate_qwen3_gguf_metadata(&content, config, &prepared.tokenizer, definition)?;
             validate_qwen3_gguf_tensors(&content, config, definition)?;
             QuantizedQwen3::from_gguf(content, &mut reader, device)
                 .map(LoadedWeights::QuantizedQwen3)
                 .map_err(|error| CandleError::ModelLoading(error.to_string()))
         }
-        LoaderBackend::LlamaSafetensors => Err(CandleError::UnsupportedModelFamily(
+        PreparedBackend::LlamaSafetensors(_) => Err(CandleError::UnsupportedModelFamily(
             "a safetensors profile cannot be loaded from GGUF artifacts".to_string(),
         )),
     }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
-use rig_core::effect::{EffectKind, HandlerDescriptor, family};
+use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Relayed};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
@@ -76,8 +76,6 @@ struct StallsAfterText {
 }
 
 impl Serve for StallsAfterText {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.inner.descriptor()
     }
@@ -329,7 +327,4 @@ fn a_turn_killed_in_a_later_model_call_keeps_its_results_and_text() {
     );
 }
 
-#[test]
-fn stages_are_ordered_with_the_defaults() {
-    rig_defaults_test_support::assert_stages_ordered(CrashResumePlugin);
-}
+rig_defaults_test_support::stages_ordered_test!(CrashResumePlugin);

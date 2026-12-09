@@ -426,6 +426,14 @@ impl ModelSpec {
         }
     }
 
+    /// The most tokens a reply from this model may write: its output limit
+    /// held to its window, as a reply never outgrows the window; `None` when
+    /// the output limit is not known.
+    pub fn output_limit(&self) -> Option<u32> {
+        let window = self.context_window.unwrap_or(u32::MAX);
+        self.max_output_tokens.map(|output| output.min(window))
+    }
+
     /// This spec writing at most `tokens` in one reply.
     pub fn with_max_output_tokens(mut self, tokens: u32) -> Self {
         self.max_output_tokens = Some(tokens);
@@ -566,39 +574,25 @@ impl ModelSpec {
 
     /// The refusals of `options` and of a request's `temperature`.
     fn rules(&self, options: &GenerationOptions, temperature: Option<f64>) -> Vec<CatalogRefusal> {
-        let mut refusals = Vec::new();
-        if let Some(reason) = options
-            .reasoning
-            .as_ref()
-            .and_then(|reasoning| self.reasoning.refusal(reasoning))
-        {
-            refusals.push(CatalogRefusal {
-                option: OptionName::Reasoning,
-                reason,
-            });
-        }
-        if let Some(reason) = options
-            .cache
-            .as_ref()
-            .and_then(|cache| self.caching.refusal(cache))
-        {
-            refusals.push(CatalogRefusal {
-                option: OptionName::Cache,
-                reason,
-            });
-        }
-        let reasons = self.reasons_with(options.reasoning.as_ref());
-        let sampled = [
-            (OptionName::Temperature, temperature.is_some()),
-            (OptionName::TopP, options.top_p.is_some()),
-        ];
-        for (option, set) in sampled {
+        let reasoning = options.reasoning.as_ref();
+        let reasons = self.reasons_with(reasoning);
+        let sampled = |option: OptionName, set: bool| {
             let refusal = set.then(|| self.sampling_refusal(option.as_str(), reasons));
-            if let Some(reason) = refusal.flatten() {
-                refusals.push(CatalogRefusal { option, reason });
-            }
-        }
-        refusals
+            refusal.flatten()
+        };
+        let reasoned = reasoning.and_then(|it| self.reasoning.refusal(it));
+        let cached = (options.cache.as_ref()).and_then(|it| self.caching.refusal(it));
+        let temperature = sampled(OptionName::Temperature, temperature.is_some());
+        let top_p = sampled(OptionName::TopP, options.top_p.is_some());
+        [
+            (OptionName::Reasoning, reasoned),
+            (OptionName::Cache, cached),
+            (OptionName::Temperature, temperature),
+            (OptionName::TopP, top_p),
+        ]
+        .into_iter()
+        .filter_map(|(option, reason)| reason.map(|reason| CatalogRefusal { option, reason }))
+        .collect()
     }
 
     /// Why the model takes no `field`, a sampling parameter, when it reasons
@@ -674,12 +668,21 @@ impl ReasoningChoice {
 
 /// A reasoning setting a model does not take, and the ones it does.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the reasoning settings are {}, not `{name}`", choices.join(", "))]
+#[error("the reasoning settings are {}{}, not `{name}`", choices.join(", "), tokens(budget))]
 pub struct UnknownReasoning {
-    /// The name asked for.
+    /// The text asked for.
     pub name: String,
     /// The names of the model's [`ReasoningSupport::choices`].
     pub choices: Vec<&'static str>,
+    /// The reasoning-token budgets the model takes, if it takes one.
+    pub budget: Option<RangeInclusive<u32>>,
+}
+
+/// `budget` as the last of the settings an [`UnknownReasoning`] lists.
+fn tokens(budget: &Option<RangeInclusive<u32>>) -> String {
+    budget.as_ref().map_or_else(String::new, |range| {
+        format!(", or {} to {} tokens", range.start(), range.end())
+    })
 }
 
 /// Token budgets for the named levels on a model that takes a budget
@@ -749,10 +752,61 @@ impl ReasoningSupport {
             .iter()
             .find(|choice| choice.name == name)
             .copied()
-            .ok_or_else(|| UnknownReasoning {
-                name: name.to_owned(),
-                choices: choices.iter().map(|choice| choice.name).collect(),
-            })
+            .ok_or_else(|| self.unknown(name, &choices))
+    }
+
+    /// The setting `text` names for this model, `None` for the provider
+    /// default: a name of [`Self::choices`], so `high` is a budget on a model
+    /// that takes a budget and no levels; or else `off`, a level's word or
+    /// `<n> tokens` that the model takes ([`Self::refusal`]). Surrounding
+    /// spaces are ignored. [`Self::name_of`] prints what this reads back.
+    ///
+    /// # Errors
+    ///
+    /// [`UnknownReasoning`] with the settings there are, when the model
+    /// takes no setting named `text`.
+    pub fn parse(&self, text: &str) -> Result<Option<Reasoning>, UnknownReasoning> {
+        let text = text.trim();
+        let choices = self.choices();
+        if let Some(choice) = choices.iter().find(|choice| choice.name == text) {
+            return Ok(choice.reasoning);
+        }
+        match read(text) {
+            Some(Some(reasoning)) if self.refusal(&reasoning).is_none() => Ok(Some(reasoning)),
+            _ => Err(self.unknown(text, &choices)),
+        }
+    }
+
+    /// The text [`Self::parse`] reads back as `setting` on this model: the
+    /// name of the first of [`Self::choices`] that is `setting`, or else
+    /// `off`, the level's word or `<n> tokens`.
+    pub fn name_of(&self, setting: Option<Reasoning>) -> String {
+        let choices = self.choices();
+        match choices.iter().find(|choice| choice.reasoning == setting) {
+            Some(choice) => choice.name.to_owned(),
+            None => match setting {
+                None => "default".to_owned(),
+                Some(Reasoning::Off) => "off".to_owned(),
+                Some(Reasoning::Effort(level)) => level.as_str().to_owned(),
+                Some(Reasoning::Budget { tokens }) => format!("{tokens} tokens"),
+            },
+        }
+    }
+
+    /// Whether `text` could name a setting on some model: `default`, `off`,
+    /// a level's word or `<n> tokens`. For checking a setting written before
+    /// its model is known; [`Self::parse`] reads it once it is.
+    pub fn reads(text: &str) -> bool {
+        read(text.trim()).is_some()
+    }
+
+    /// `text` refused, with the settings there are.
+    fn unknown(&self, text: &str, choices: &[ReasoningChoice]) -> UnknownReasoning {
+        UnknownReasoning {
+            name: text.to_owned(),
+            choices: choices.iter().map(|choice| choice.name).collect(),
+            budget: self.budget().cloned(),
+        }
     }
 
     /// Whether the model reasons at all.
@@ -842,6 +896,22 @@ impl ReasoningSupport {
             },
         }
     }
+}
+
+/// The setting `text` spells whatever the model: `Some(None)` for
+/// `default`, else `off`, a level's word or `<n> tokens`.
+fn read(text: &str) -> Option<Option<Reasoning>> {
+    let reasoning = match text {
+        "default" => return Some(None),
+        "off" => Reasoning::Off,
+        _ => match text.strip_suffix(" tokens") {
+            Some(tokens) => Reasoning::Budget {
+                tokens: tokens.trim().parse().ok()?,
+            },
+            None => Reasoning::Effort(Effort::named(text)?),
+        },
+    };
+    Some(Some(reasoning))
 }
 
 impl CacheSupport {

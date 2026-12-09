@@ -1,4 +1,5 @@
 use super::ProviderResponseError;
+use crate::error::FailureClass;
 use http::StatusCode;
 
 /// The one funnel preserves a provider's status and body across every route:
@@ -56,6 +57,15 @@ fn funnel_preserves_status_and_body() {
     let err = E::from_provider_body("");
     assert_eq!(err.provider_response_body(), Some(""));
     assert!(err.provider_response_json().expect("ok").is_none());
+    // A plain-text body is kept, and reading it as JSON fails.
+    let err = E::from_provider_body("not json");
+    assert_eq!(err.provider_response_body(), Some("not json"));
+    assert!(err.provider_response_json().is_err());
+    // A rig diagnostic is not a provider's reply.
+    let err = E::Provider("internal diagnostic".to_string());
+    assert_eq!(err.provider_response_body(), None);
+    assert_eq!(err.provider_response_status(), None);
+    assert_eq!(err.provider_response_json().expect("no body"), None);
 
     // A transport that reported the reply as an error routes through the
     // same funnel: status, body and headers -> ProviderResponse; no
@@ -85,7 +95,7 @@ fn funnel_preserves_status_and_body() {
     .into();
     assert!(matches!(err, E::ProviderResponse(_)));
 
-    // rig#2210 — headers are only present when a capture path
+    // Headers are only present when a capture path
     // preserved them. The status+body funnels never have any...
     for err in [
         E::from_http_response(StatusCode::TOO_MANY_REQUESTS, body),
@@ -147,7 +157,7 @@ fn retry_after_headers() -> http::HeaderMap {
     headers
 }
 
-/// rig#2314: the transport id stamps onto the preserved response, so
+/// The transport id stamps onto the preserved response, so
 /// status, body and id all stay recoverable and the id appears in the
 /// logged message.
 #[test]
@@ -201,7 +211,7 @@ fn stamping_never_overwrites_an_earlier_id_and_is_a_no_op_without_a_slot() {
     assert_eq!(error.provider_request_id(), None);
 }
 
-/// rig#2210 × rig#2314: the two pieces of transport metadata are captured
+/// The two pieces of transport metadata are captured
 /// on the same path and must not evict each other.
 #[test]
 fn request_id_and_headers_coexist_on_one_error() {
@@ -273,7 +283,7 @@ fn attaching_headers_to_a_slotless_variant_is_a_no_op() {
     assert!(error.provider_response_headers().is_none());
 }
 
-/// Display goldens (rig#2315 error matrix): error strings are what
+/// Display goldens: error strings are what
 /// callers grep and alert on — message churn must be a reviewed diff.
 #[test]
 fn display_goldens_for_error_shapes() {
@@ -312,7 +322,7 @@ fn display_goldens_for_error_shapes() {
         "Invalid status code 404 Not Found with message: x"
     );
 
-    // rig#2210: capturing headers must never change the text a caller logs.
+    // Capturing headers must never change the text a caller logs.
     for build in [
         crate::error::ProviderError::from_http_response,
         |status, body| {
@@ -368,12 +378,23 @@ fn provider_response_error_round_trips_its_identity_and_not_its_headers() {
 
     let bad = r#"{"status":99,"body":"","provider_request_id":null,"headers":null}"#;
     assert!(serde_json::from_str::<ProviderResponseError>(bad).is_err());
+    assert!(serde_json::from_str::<ProviderResponseError>(r#"{"status":99,"body":""}"#).is_err());
+    assert!(
+        serde_json::from_str::<ProviderResponseError>(
+            r#"{"body":"gone","route":"openai /models"}"#
+        )
+        .is_err()
+    );
+    assert_eq!(
+        serde_json::from_str::<ProviderResponseError>(r#"{"body":"gone"}"#).unwrap(),
+        bare
+    );
 }
 
 /// A provider error that arrives with no HTTP status (an error frame inside
 /// a stream, a gRPC reply) is still retried when the provider's own code
-/// says the condition is transient. Ported from #2524, with one deliberate
-/// change: a known code now outranks the `transient` hint.
+/// says the condition is transient. A known code outranks the `transient`
+/// hint.
 #[test]
 fn a_body_borne_transient_code_is_retryable_without_a_status() {
     let overloaded = ProviderResponseError::without_status(
@@ -540,9 +561,9 @@ fn the_code_table_decides_known_codes_in_any_case() {
     }
 }
 
-/// Precedence: refusal > non-success status > known code > `transient`.
+/// Precedence: refusal > final code > non-success status > known code > `transient`.
 #[test]
-fn a_known_code_outranks_the_hint_and_a_status_outranks_the_code() {
+fn a_final_code_outranks_the_status_which_outranks_any_other_code() {
     let overloaded = r#"{"error":{"type":"overloaded_error"}}"#;
     let quota = r#"{"error":{"type":"insufficient_quota"}}"#;
     let unknown = r#"{"error":{"type":"mystery"}}"#;
@@ -570,9 +591,19 @@ fn a_known_code_outranks_the_hint_and_a_status_outranks_the_code() {
             .with_code(Some("mystery".to_owned()))
             .is_retryable()
     );
-    // A non-success status decides before any code.
+    // A non-success status decides before a transient code.
     assert!(!ProviderResponseError::new(StatusCode::BAD_REQUEST, overloaded).is_retryable());
-    assert!(ProviderResponseError::new(StatusCode::SERVICE_UNAVAILABLE, quota).is_retryable());
+    // A final code decides before the status: a spent quota answers 429, and waiting refills none.
+    for status in [
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        assert!(!ProviderResponseError::new(status, quota).is_retryable());
+        let coded = ProviderResponseError::new(status, "opaque")
+            .with_code(Some("insufficient_quota".to_owned()));
+        assert!(!coded.is_retryable());
+    }
+    assert!(ProviderResponseError::new(StatusCode::TOO_MANY_REQUESTS, unknown).is_retryable());
     // A 2xx envelope is classified by its code, as in band.
     assert!(ProviderResponseError::new(StatusCode::OK, overloaded).is_retryable());
     // A refusal beats everything.
@@ -599,10 +630,10 @@ fn a_deserialized_record_re_derives_its_verdict_from_the_body() {
     assert_eq!(back, reply);
 }
 
-/// The located error as JSON: nested errors under `error`, an error event
-/// as itself.
+/// The error a body carries, as JSON: nested errors under `error`, an
+/// error event as itself.
 #[test]
-fn the_envelope_json_is_the_located_error() {
+fn the_envelope_json_is_the_error_the_body_carries() {
     use serde_json::json;
     for (body, error) in [
         (
@@ -692,4 +723,224 @@ fn a_bare_error_object_or_an_array_body_is_still_classified() {
     )
     .with_transient(Some(false));
     assert!(hinted.report().retryable);
+}
+
+/// Non-JSON Serde formats that inspect struct names must continue to observe
+/// the historical `ProviderResponseErrorWire` wire name on both sides.
+#[test]
+fn serde_preserves_wire_struct_name() {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    struct SerProbe<'a> {
+        name: &'a mut Option<&'static str>,
+    }
+
+    macro_rules! unsupported_ser {
+        ($($fn_name:ident($($arg:ident: $ty:ty),*) -> $ret:ty),* $(,)?) => {
+            $(
+                fn $fn_name(self, $($arg: $ty),*) -> Result<$ret, Self::Error> {
+                    let _ = ($($arg,)*);
+                    Err(serde::ser::Error::custom("expected struct"))
+                }
+            )*
+        };
+    }
+
+    impl Serializer for SerProbe<'_> {
+        type Ok = serde_json::Value;
+        type Error = serde_json::Error;
+        type SerializeSeq = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeTuple = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeTupleStruct = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeTupleVariant = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeMap = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeStruct = <serde_json::value::Serializer as Serializer>::SerializeStruct;
+        type SerializeStructVariant = serde::ser::Impossible<Self::Ok, Self::Error>;
+
+        unsupported_ser!(
+            serialize_bool(v: bool) -> Self::Ok,
+            serialize_i8(v: i8) -> Self::Ok,
+            serialize_i16(v: i16) -> Self::Ok,
+            serialize_i32(v: i32) -> Self::Ok,
+            serialize_i64(v: i64) -> Self::Ok,
+            serialize_u8(v: u8) -> Self::Ok,
+            serialize_u16(v: u16) -> Self::Ok,
+            serialize_u32(v: u32) -> Self::Ok,
+            serialize_u64(v: u64) -> Self::Ok,
+            serialize_f32(v: f32) -> Self::Ok,
+            serialize_f64(v: f64) -> Self::Ok,
+            serialize_char(v: char) -> Self::Ok,
+            serialize_str(v: &str) -> Self::Ok,
+            serialize_bytes(v: &[u8]) -> Self::Ok,
+            serialize_none() -> Self::Ok,
+            serialize_unit() -> Self::Ok,
+            serialize_unit_struct(name: &'static str) -> Self::Ok,
+            serialize_unit_variant(name: &'static str, idx: u32, variant: &'static str) -> Self::Ok,
+            serialize_seq(len: Option<usize>) -> Self::SerializeSeq,
+            serialize_tuple(len: usize) -> Self::SerializeTuple,
+            serialize_tuple_struct(name: &'static str, len: usize) -> Self::SerializeTupleStruct,
+            serialize_tuple_variant(name: &'static str, idx: u32, variant: &'static str, len: usize) -> Self::SerializeTupleVariant,
+            serialize_map(len: Option<usize>) -> Self::SerializeMap,
+            serialize_struct_variant(name: &'static str, idx: u32, variant: &'static str, len: usize) -> Self::SerializeStructVariant,
+        );
+
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+            Err(serde::ser::Error::custom("expected struct"))
+        }
+
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(serde::ser::Error::custom("expected struct"))
+        }
+
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(serde::ser::Error::custom("expected struct"))
+        }
+
+        fn serialize_struct(
+            self,
+            name: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStruct, Self::Error> {
+            *self.name = Some(name);
+            serde_json::value::Serializer.serialize_struct(name, len)
+        }
+    }
+
+    struct DeProbe<'a> {
+        value: serde_json::Value,
+        name: &'a mut Option<&'static str>,
+    }
+
+    impl<'de> Deserializer<'de> for DeProbe<'_> {
+        type Error = serde_json::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("expected struct"))
+        }
+
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.name = Some(name);
+            self.value.deserialize_struct(name, fields, visitor)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    let reply = ProviderResponseError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":{"type":"overloaded_error"}}"#,
+    )
+    .with_code(Some("overloaded_error".to_owned()));
+
+    let mut ser_name = None;
+    let Ok(wire) = reply.serialize(SerProbe {
+        name: &mut ser_name,
+    }) else {
+        panic!("ProviderResponseError should serialize as a struct");
+    };
+    assert_eq!(ser_name, Some("ProviderResponseErrorWire"));
+
+    let mut de_name = None;
+    let Ok(back) = ProviderResponseError::deserialize(DeProbe {
+        value: wire,
+        name: &mut de_name,
+    }) else {
+        panic!("ProviderResponseError should deserialize as a struct");
+    };
+    assert_eq!(de_name, Some("ProviderResponseErrorWire"));
+    assert_eq!(back, reply);
+}
+
+/// The status half of the table agrees with the retry table: a status's
+/// class is transient exactly when [`crate::error::retryable_status`]
+/// retries it.
+#[test]
+fn a_status_class_is_transient_exactly_when_the_status_is_retried() {
+    for status in 100..=599 {
+        let transient = super::classify_status(status).is_some_and(FailureClass::is_transient);
+        assert_eq!(
+            transient,
+            crate::error::retryable_status(Some(status)),
+            "{status}"
+        );
+    }
+}
+
+/// Replies as providers send them, each with the class a caller acts on: a
+/// spent quota answered with 429 is final, a bare 429 a rate limit.
+#[test]
+fn real_replies_get_the_class_a_caller_acts_on() {
+    let quota =
+        r#"{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}"#;
+    let billing = r#"{"error":{"code":"billing_hard_limit_reached","message":"Billing limit."}}"#;
+    let overloaded =
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+    let cases = [
+        (StatusCode::TOO_MANY_REQUESTS, quota, FailureClass::Final),
+        (StatusCode::TOO_MANY_REQUESTS, billing, FailureClass::Final),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "slow down",
+            FailureClass::RateLimited,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            FailureClass::Overloaded,
+        ),
+        (StatusCode::GATEWAY_TIMEOUT, "late", FailureClass::Timeout),
+        (StatusCode::UNAUTHORIZED, "bad key", FailureClass::Auth),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too big",
+            FailureClass::ContextOverflow,
+        ),
+        (StatusCode::BAD_REQUEST, "bad", FailureClass::Final),
+        (StatusCode::BAD_REQUEST, overloaded, FailureClass::Final),
+    ];
+    for (status, body, class) in cases {
+        let reply = ProviderResponseError::new(status, body);
+        assert_eq!(reply.failure_class(), class, "{status} {body}");
+        assert_eq!(
+            reply.is_retryable(),
+            class.is_transient(),
+            "{status} {body}"
+        );
+    }
+    let Some(status) = StatusCode::from_u16(529).ok() else {
+        return;
+    };
+    let reply = ProviderResponseError::new(status, overloaded);
+    assert_eq!(reply.failure_class(), FailureClass::Overloaded);
+    assert!(reply.is_retryable());
+    let refused = ProviderResponseError::new(StatusCode::OK, "no").with_refusal(true);
+    assert_eq!(refused.failure_class(), FailureClass::Refusal);
+    let overflow = ProviderResponseError::without_status(
+        r#"{"error":{"code":"context_length_exceeded","message":"too long"}}"#,
+    );
+    assert_eq!(overflow.failure_class(), FailureClass::ContextOverflow);
+    let hinted = ProviderResponseError::without_status("reset").with_transient(Some(true));
+    assert_eq!(hinted.failure_class(), FailureClass::Transport);
 }

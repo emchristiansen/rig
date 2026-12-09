@@ -24,8 +24,8 @@ Add the companion crate to your `Cargo.toml`, along with the rig-core crate:
 
 ```toml
 [dependencies]
-rig-sqlite = "0.46.0"
-rig-core = "0.46.0"
+rig-sqlite = "0.47.0"
+rig-core = "0.47.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ```
@@ -42,11 +42,14 @@ With the `memory` feature, `SqliteSessionStore` keeps
 [rig-memory](../rig-memory) sessions in a SQLite database, so a conversation
 survives a restart and every process that opens the file shares it. It is a
 rig-memory `AsyncStore`: use it with `load_async` and `save_async`, or give it
-to an agent with `AgentBuilder::memory`.
+to an agent with `AgentBuilder::memory`. Use `store.session("my-session")?` to
+isolate a multi-agent session's logs and files in the same database. Existing
+unscoped keys are unchanged. Use `rig_memory::Replica` to attach the store to a
+rig-ecs world.
 
 ```toml
 [dependencies]
-rig-sqlite = { version = "0.46.0", features = ["memory"] }
+rig-sqlite = { version = "0.47.0", features = ["memory"] }
 ```
 
 `SqliteSessionStore::open` makes three tables when they are missing,
@@ -151,3 +154,6 @@ results correct, including with `samples(1)`, but requires exhaustive candidate
 retrieval. For frequently-used scalar filters, prefer storing the value in a
 regular column marked with `Column::indexed()` so sqlite-vec can apply it during
 candidate search.
+An indexed column whose type declares a collation, such as
+`TEXT COLLATE NOCASE`, is the exception: sqlite-vec compares metadata without
+collations, so its filters run on the document table the same way.

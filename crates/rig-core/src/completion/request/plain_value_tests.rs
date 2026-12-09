@@ -1,5 +1,5 @@
-//! `CompletionRequest::new` and its setters build what #2600's request
-//! builder built, and a response reads
+//! `CompletionRequest::new` and its setters build the request written out
+//! here, and a response reads
 //! back as text, reasoning, tool calls and the assistant turn. Every expected
 //! value is written out here.
 
@@ -188,6 +188,32 @@ fn additional_params_merge_and_none_clears() {
 
     let cleared = merged.additional_params(None);
     assert_same(&cleared, &bare(vec![Message::user("p")]));
+}
+
+/// Non-object `additional_params` stay untouched when provider tools are added
+/// so encoding's boundary check rejects them consistently, while `null` still
+/// acts as absent params.
+#[test]
+fn provider_tools_preserve_invalid_non_object_additional_params() {
+    for invalid in [
+        serde_json::json!(["x"]),
+        serde_json::json!(true),
+        serde_json::json!(7),
+        serde_json::json!("oops"),
+    ] {
+        let request = CompletionRequest::new("hi")
+            .additional_params(invalid.clone())
+            .provider_tool(ProviderToolDefinition::new("web_search"));
+        assert_eq!(request.additional_params, Some(invalid));
+    }
+
+    let from_null = CompletionRequest::new("hi")
+        .additional_params(serde_json::Value::Null)
+        .provider_tool(ProviderToolDefinition::new("web_search"));
+    assert_eq!(
+        from_null.additional_params,
+        Some(serde_json::json!({"tools": [{"type": "web_search"}]}))
+    );
 }
 
 #[test]

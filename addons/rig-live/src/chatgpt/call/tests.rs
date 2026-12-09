@@ -5,7 +5,7 @@
 
 use super::*;
 use bytes::Bytes;
-use rig_core::http_client::{HttpClientExt, LazyBody};
+use rig_core::http_client::{BoxedStream, HttpClientExt, RequestBody};
 use rig_core::providers::chatgpt;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::wasm_compat::WasmCompatSend;
@@ -82,20 +82,19 @@ impl Backend {
 }
 
 impl HttpClientExt for Backend {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: http::Request<T>,
-    ) -> impl Future<Output = http_client::Result<http::Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
+        req: http::Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<http::Response<BoxedStream>>> + WasmCompatSend + 'static
     {
-        let (parts, body) = req.into_parts();
+        let (parts, RequestBody::Bytes(body)) = req.into_parts() else {
+            panic!("call creation sends a serialized body");
+        };
         self.requests.lock().expect("unpoisoned").push(Captured {
             method: parts.method,
             uri: parts.uri,
             headers: parts.headers,
-            body: body.into(),
+            body,
         });
         let reply = self.clone();
         async move {
@@ -108,7 +107,7 @@ impl HttpClientExt for Backend {
             }
             let response_status = reply.status;
             let response_headers = reply.headers.clone();
-            let body: LazyBody<U> = Box::pin(async move {
+            let body: BoxedStream = Box::pin(futures::stream::once(async move {
                 if matches!(reply.rejection_at, RejectionAt::BodyTransport) {
                     return Err(http_client::Error::StreamEnded);
                 }
@@ -119,34 +118,14 @@ impl HttpClientExt for Backend {
                         String::from_utf8_lossy(&reply.body).into_owned(),
                     ));
                 }
-                Ok(U::from(reply.body))
-            });
+                Ok(reply.body)
+            }));
             let mut response = http::Response::builder().status(response_status);
             if let Some(headers) = response.headers_mut() {
                 *headers = response_headers;
             }
             response.body(body).map_err(http_client::Error::Protocol)
         }
-    }
-
-    fn send_multipart<U>(
-        &self,
-        _req: http::Request<http_client::MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<http::Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        std::future::ready(Err(http_client::Error::StreamEnded))
-    }
-
-    fn send_streaming<T>(
-        &self,
-        _req: http::Request<T>,
-    ) -> impl Future<Output = http_client::Result<http_client::StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        std::future::ready(Err(http_client::Error::StreamEnded))
     }
 }
 

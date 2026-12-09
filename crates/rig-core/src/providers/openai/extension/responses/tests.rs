@@ -4,34 +4,37 @@
 
 use super::*;
 use crate::completion::ProviderOptions;
-use crate::providers::openai::extension::{OpenAiExt, OpenAiOptions};
+use crate::providers::openai::extension::{IncompleteReason, OpenAiExt};
 use serde_json::json;
 
-fn fully_set() -> OpenAiResponsesOptions {
-    OpenAiResponsesOptions::default()
-        .input([json!({"type": "compaction", "id": "cmp_1"})])
-        .reasoning_summary(ReasoningSummary::Detailed)
-        .reasoning_mode(ReasoningMode::Pro)
-        .reasoning_context(ReasoningContext::AllTurns)
-        .include([
-            Include::FileSearchCallResults,
-            Include::MessageOutputTextLogprobs,
-        ])
-        .conversation("conv_1")
-        .truncation(Truncation::Disabled)
-        .context_management([ContextManagement::compaction(None)])
-        .prompt_cache_comparison("resp_0")
-        .background(true)
-        .max_tool_calls(4)
-        .top_logprobs(5)
-        .access_programs(AccessPrograms::cyber(CyberAccess::DaybreakBlue))
+fn fully_set() -> ProviderOptions {
+    ProviderOptions::new()
+        .push(INPUT, json!({"type": "compaction", "id": "cmp_1"}))
+        .set(REASONING_SUMMARY, ReasoningSummary::Detailed)
+        .set(REASONING_MODE, ReasoningMode::Pro)
+        .set(REASONING_CONTEXT, ReasoningContext::AllTurns)
+        .set(
+            INCLUDE,
+            [
+                Include::FileSearchCallResults,
+                Include::MessageOutputTextLogprobs,
+            ],
+        )
+        .set(CONVERSATION, "conv_1")
+        .set(TRUNCATION, Truncation::Disabled)
+        .set(CONTEXT_MANAGEMENT, [ContextManagement::compaction(None)])
+        .set(PROMPT_CACHE_COMPARISON, "resp_0")
+        .set(BACKGROUND, true)
+        .set(MAX_TOOL_CALLS, 4)
+        .set(TOP_LOGPROBS, 5)
+        .set(
+            ACCESS_PROGRAMS,
+            AccessPrograms::cyber(CyberAccess::DaybreakBlue),
+        )
 }
 
 fn sections() -> Value {
-    let entry = ProviderOptions::new()
-        .with::<OpenAiExt>(&OpenAiOptions::default().responses(fully_set()))
-        .expect("the options are sections");
-    serde_json::to_value(entry.get::<OpenAiExt>()).expect("the sections serialize")
+    serde_json::to_value(fully_set().get::<OpenAiExt>()).expect("the sections serialize")
 }
 
 #[test]
@@ -67,7 +70,7 @@ fn leaves(value: &Value, at: String, out: &mut Vec<String>) {
 }
 
 /// The body leaves the Responses wire writes itself or maps a
-/// `GenerationOptions` field to (section 6.3 of `TYPED_OPTIONS.md`).
+/// `GenerationOptions` field to (section 2.3 of `TYPED_OPTIONS.md`).
 const RESERVED: &[&str] = &[
     "/model",
     "/input",
@@ -108,4 +111,28 @@ fn no_field_writes_a_reserved_leaf() {
             );
         }
     }
+}
+
+/// Each reason the Responses and Codex backends send reads as its own
+/// variant and spells itself back as the wire does; another reason is kept
+/// verbatim in `Other`, and an absent or empty one is no reason.
+#[test]
+fn incomplete_reasons_read_typed_and_spell_back() {
+    for (wire, reason) in [
+        ("max_output_tokens", IncompleteReason::MaxOutputTokens),
+        ("content_filter", IncompleteReason::ContentFilter),
+        ("max_messages", IncompleteReason::MaxMessages),
+        ("steered", IncompleteReason::Steered),
+        ("interrupted", IncompleteReason::Interrupted),
+        (
+            "max_tool_calls",
+            IncompleteReason::Other("max_tool_calls".to_owned()),
+        ),
+    ] {
+        assert_eq!(IncompleteReason::from_wire(wire), reason, "{wire}");
+        assert_eq!(reason.as_str(), wire);
+        assert_eq!(reason.to_string(), wire);
+    }
+    assert_eq!(IncompleteReason::of(Some("")), None);
+    assert_eq!(IncompleteReason::of(None), None);
 }

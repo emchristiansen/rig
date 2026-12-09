@@ -41,6 +41,7 @@ fn a_question_shows_its_body_choices_and_typed_answer() {
                 detail: None,
                 checked: false,
                 more: None,
+                parent: None,
             })
             .into(),
         free_text: true,
@@ -48,23 +49,18 @@ fn a_question_shows_its_body_choices_and_typed_answer() {
         ticks: true,
         multiple: false,
         selected: 0,
+        open_all: false,
         edit: None,
         keys: &[],
         finds_more: false,
     };
     let mut choosing = PickerInput {
         filter: "allow".to_owned(),
-        selected: 0,
-        ticked: Vec::new(),
-        scroll: 0,
-        draft: None,
-        more: false,
-        touched: false,
-        picked: None,
+        ..PickerInput::default()
     };
     // What is typed filters the choices and is an answer of its own.
     assert_eq!(
-        shown.rows(&choosing.filter),
+        shown.rows(&choosing),
         [Row::Item(1), Row::Item(2), Row::Typed]
     );
     let screen = drawn_choice(&mut choosing, &shown);
@@ -111,6 +107,7 @@ fn a_secret_is_drawn_hidden() {
         ticks: false,
         multiple: false,
         selected: 0,
+        open_all: false,
         edit: None,
         keys: &[],
         finds_more: false,
@@ -338,14 +335,16 @@ fn the_input_is_a_flat_band_with_no_box_drawing() {
 }
 
 #[test]
-fn the_input_has_its_keys_over_its_text_and_the_status_line_under_it_until_typed() {
+fn the_input_hides_its_keys_while_typed_and_keeps_the_status_line_under_its_text() {
     use rig_core::completion::Message;
     use rig_ecs::agent::Conversation;
 
-    use crate::tests::{type_text, view_app};
-    use crate::{Side, StatusItem, StatusItems, Tone, TuiTestScreen};
+    use crate::tests::{type_text, view_app_with};
+    use crate::{Side, StatusItem, StatusItems, Tone, TuiPlugins, TuiTestScreen};
 
-    let (mut app, agent) = view_app();
+    let (mut app, agent) = view_app_with(|app| {
+        app.add_plugins(TuiPlugins);
+    });
     app.insert_resource(TuiTestScreen::new(100, 24));
     if let Some(mut items) = app.world_mut().get_mut::<StatusItems>(agent) {
         items.show(StatusItem::new("model", Side::Left, 0, u8::MAX).says("a-model", Tone::Plain));
@@ -384,7 +383,7 @@ fn the_input_has_its_keys_over_its_text_and_the_status_line_under_it_until_typed
         "{rows:?}"
     );
     assert!(
-        status(&rows).is_some_and(|row| row.trim().is_empty()),
+        status(&rows).is_some_and(|row| row.contains("a-model")),
         "{rows:?}"
     );
 }
@@ -426,10 +425,12 @@ fn a_replys_table_is_fit_again_when_the_width_changes() {
 
 #[test]
 fn the_inputs_keys_drop_from_the_end_on_a_narrow_screen() {
-    use crate::TuiTestScreen;
-    use crate::tests::view_app;
+    use crate::tests::view_app_with;
+    use crate::{TuiPlugins, TuiTestScreen};
 
-    let (mut app, _) = view_app();
+    let (mut app, _) = view_app_with(|app| {
+        app.add_plugins(TuiPlugins);
+    });
     app.insert_resource(TuiTestScreen::new(50, 12));
     app.update();
     let rows = app.world().resource::<TuiTestScreen>().rows();
@@ -466,4 +467,24 @@ fn a_plain_theme_draws_no_color_at_all() {
         .find(|cell| cell.fg != Color::Reset || cell.bg != Color::Reset);
     assert_eq!(colored, None);
     assert!(screen.rows().iter().any(|row| row.contains("A heading")));
+}
+
+/// A queued message's tab is spacing, as the transcript draws it.
+#[test]
+fn a_queued_messages_tab_is_spacing() {
+    use rig_ecs::inbox::{DeliveryMode, Incoming};
+    let message = Incoming::new("a\tb\n\tc", DeliveryMode::Queue);
+    let mut lines = Vec::new();
+    super::inbox_lines(&[&message], &Theme::default(), &mut lines);
+    let rows: Vec<String> = lines
+        .iter()
+        .flat_map(|line| crate::wrap::wrap(&line.line, 80))
+        .map(|(row, _)| row.to_string())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("after this turn: a    b"))
+            && rows.iter().any(|row| row.contains("        c")),
+        "{rows:#?}"
+    );
 }

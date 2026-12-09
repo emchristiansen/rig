@@ -66,19 +66,19 @@ impl Backend {
 }
 
 impl HttpClientExt for Backend {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: http::Request<T>,
-    ) -> impl Future<Output = http_client::Result<http::Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        let (parts, body) = req.into_parts();
+        req: http::Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<http::Response<http_client::BoxedStream>>>
+    + WasmCompatSend
+    + 'static {
+        let (parts, RequestBody::Bytes(body)) = req.into_parts() else {
+            panic!("session creation sends a serialized body");
+        };
         self.requests
             .lock()
             .expect("unpoisoned")
-            .push(http::Request::from_parts(parts, body.into()));
+            .push(http::Request::from_parts(parts, body));
         let reply = self.clone();
         async move {
             if matches!(reply.delivery, Delivery::SendTransport) {
@@ -93,38 +93,18 @@ impl HttpClientExt for Backend {
             }
             let status = reply.status;
             let headers = reply.headers.clone();
-            let body: LazyBody<U> = Box::pin(async move {
+            let body: http_client::BoxedStream = Box::pin(futures::stream::once(async move {
                 if matches!(reply.delivery, Delivery::BodyTransport) {
                     return Err(http_client::Error::StreamEnded);
                 }
-                Ok(U::from(reply.body))
-            });
+                Ok(reply.body)
+            }));
             let mut response = http::Response::builder().status(status);
             if let Some(response_headers) = response.headers_mut() {
                 *response_headers = headers;
             }
             response.body(body).map_err(http_client::Error::Protocol)
         }
-    }
-
-    fn send_multipart<U>(
-        &self,
-        _req: http::Request<http_client::MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<http::Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        std::future::ready(Err(http_client::Error::StreamEnded))
-    }
-
-    fn send_streaming<T>(
-        &self,
-        _req: http::Request<T>,
-    ) -> impl Future<Output = http_client::Result<http_client::StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        std::future::ready(Err(http_client::Error::StreamEnded))
     }
 }
 

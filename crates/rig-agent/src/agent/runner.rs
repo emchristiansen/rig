@@ -26,8 +26,9 @@ use super::{
     telemetry::acquire_agent_span,
 };
 use crate::run::{AgentRun, response::PromptResponse, spec::UnhandledInvalidToolCall};
+use rig_core::completion::{IntoOpt, MapOptionKey, ModelRef, OptionKey, ProviderOptions};
 use rig_core::error::ProviderError;
-use rig_core::{completion::ModelRef, message::ToolChoice};
+use rig_core::message::ToolChoice;
 
 use crate::{
     completion::{Document, Message, PromptError, Usage},
@@ -62,6 +63,9 @@ pub struct AgentRunner<O = ()> {
     /// Typed context cloned freshly for every tool dispatch.
     pub(crate) tool_context: ToolContext,
     pub(crate) concurrency: usize,
+    /// Whether a tool call waits for the earlier calls of its reply it
+    /// conflicts with ([`ordered_by_footprint`](Self::ordered_by_footprint)).
+    pub(crate) ordered: bool,
     pub(crate) error_usage: Option<Arc<Mutex<Usage>>>,
     pub(crate) output: O,
 }
@@ -95,6 +99,7 @@ impl AgentRunner {
             tool_server_handle: agent.tool_server_handle.clone(),
             tool_context: ToolContext::new(),
             concurrency: 1,
+            ordered: false,
             error_usage: None,
             output: (),
         }
@@ -159,7 +164,7 @@ impl<O> AgentRunner<O> {
         + rig_core::wasm_compat::WasmCompatSync
         + 'static,
     ) -> Self {
-        self.config.memory = Some(super::memory::Memory::new(store));
+        self.config.memory = Some(Arc::new(store));
         self
     }
 
@@ -167,12 +172,6 @@ impl<O> AgentRunner<O> {
     /// ([`AgentBuilder::conversation`](super::AgentBuilder::conversation)).
     pub fn conversation(mut self, log: impl Into<String>) -> Self {
         self.config.conversation = Some(log.into());
-        self
-    }
-
-    /// This run neither loads nor saves a conversation.
-    pub fn without_memory(mut self) -> Self {
-        self.config.memory = None;
         self
     }
 
@@ -274,12 +273,6 @@ impl<O> AgentRunner<O> {
         self
     }
 
-    /// Remove the agent's configured maximum token count for this run.
-    pub fn without_max_tokens(mut self) -> Self {
-        self.config.spec_mut().max_tokens = None;
-        self
-    }
-
     /// Shallow-merge object fields into the provider-specific parameters for
     /// this run. Later fields win. A non-object baseline is replaced by the
     /// supplied object. A later completion-call hook patch has final
@@ -289,30 +282,11 @@ impl<O> AgentRunner<O> {
         mut self,
         params: serde_json::Map<String, serde_json::Value>,
     ) -> Self {
-        let params = serde_json::Value::Object(params);
-        self.config.spec_mut().additional_params =
-            Some(match self.config.spec_mut().additional_params.take() {
-                Some(baseline) if baseline.is_object() => {
-                    crate::json_utils::merge(baseline, params)
-                }
-                _ => params,
-            });
-        self
-    }
-
-    /// Replace all provider-specific parameters for this run. A later
-    /// completion-call hook patch has final precedence: object values
-    /// shallow-merge, while a non-object on either side causes wholesale
-    /// replacement by the hook value.
-    pub fn replace_additional_params(mut self, params: serde_json::Value) -> Self {
-        self.config.spec_mut().additional_params = Some(params);
-        self
-    }
-
-    /// Remove the agent's configured provider-specific parameters for this run.
-    /// A later completion-call hook may still supply its own parameters.
-    pub fn without_additional_params(mut self) -> Self {
-        self.config.spec_mut().additional_params = None;
+        let spec = self.config.spec_mut();
+        spec.additional_params = crate::run::patch::overlay_params(
+            spec.additional_params.take(),
+            Some(serde_json::Value::Object(params)),
+        );
         self
     }
 
@@ -344,45 +318,51 @@ impl<O> AgentRunner<O> {
     }
 
     /// Overlay `options` on the agent's provider options for this run: each
-    /// provider entry `options` holds replaces the agent's, every other
-    /// entry keeps the agent's
-    /// ([`ProviderOptions::overlay`](rig_core::completion::ProviderOptions::overlay)).
-    ///
-    /// Unlike [`AgentBuilder::provider_options`](crate::agent::AgentBuilder::provider_options),
-    /// it merges rather than replaces, so calls apply in order without
-    /// loss: an entry set by an earlier [`Self::provider_option`] is kept
-    /// unless `options` holds an entry for the same provider, and a later
-    /// [`Self::provider_option`] replaces its provider's entry on top.
-    pub fn provider_options(mut self, options: rig_core::completion::ProviderOptions) -> Self {
-        self.config.spec_mut().provider_options =
-            self.config.spec.provider_options.clone().overlay(&options);
+    /// value `options` sets replaces the agent's at the same provider,
+    /// section and pointer, and every other value keeps the agent's
+    /// ([`ProviderOptions::overlay`]). A list is one value, replaced whole.
+    pub fn provider_options(mut self, options: ProviderOptions) -> Self {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).overlay(&options);
         self
     }
 
-    /// Store `options` as the entry of their provider
-    /// ([`ExtensionOptions::Ext`](rig_core::completion::ExtensionOptions::Ext))
-    /// for this run, in place of the agent's entry for that provider; every
-    /// other entry keeps the agent's. The same as
-    /// `.provider_options(ProviderOptions::new().set(options))`, so options
-    /// that write no field hold no entry and keep the agent's entry for
-    /// that provider. Options that do not serialize fail each request's
-    /// encode. See [`Self::provider_options`] for the order of calls. A
-    /// third-party provider reusing a built-in options type needs
-    /// [`ProviderOptions::with::<P>`](rig_core::completion::ProviderOptions::with)
-    /// and [`Self::provider_options`]: this stores under the built-in key.
-    pub fn provider_option<E: rig_core::completion::ExtensionOptions>(self, options: E) -> Self {
-        self.provider_options(rig_core::completion::ProviderOptions::new().set(options))
+    /// Set the typed provider option `key` to `value` for this run, in
+    /// place of the agent's value there and beside its others
+    /// ([`ProviderOptions::set`]).
+    pub fn opt<K: OptionKey>(mut self, key: K, value: impl IntoOpt<K::Value>) -> Self {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).set(key, value);
+        self
+    }
+
+    /// Append `item` to the typed list option `key` for this run, after
+    /// the agent's items ([`ProviderOptions::push`]).
+    pub fn push_opt<K, T>(mut self, key: K, item: impl IntoOpt<T>) -> Self
+    where
+        K: OptionKey<Value = Vec<T>>,
+    {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).push(key, item);
+        self
+    }
+
+    /// Set entry `name` of the typed map option `key` for this run, beside
+    /// the agent's entries ([`ProviderOptions::insert`]).
+    pub fn insert_opt<M: MapOptionKey>(
+        mut self,
+        key: M,
+        name: impl IntoOpt<M::Key>,
+        value: impl IntoOpt<M::Value>,
+    ) -> Self {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).insert(key, name, value);
+        self
     }
 
     /// Override the tool-choice policy for this run.
     pub fn tool_choice(mut self, tool_choice: ToolChoice) -> Self {
         self.config.spec_mut().tool_choice = Some(tool_choice);
-        self
-    }
-
-    /// Remove the agent's configured tool-choice policy for this run.
-    pub fn without_tool_choice(mut self) -> Self {
-        self.config.spec_mut().tool_choice = None;
         self
     }
 
@@ -429,6 +409,25 @@ impl<O> AgentRunner<O> {
         self
     }
 
+    /// Order the tool calls of one reply by what each touches, for this run:
+    /// a call waits to start until every earlier call of its reply that it
+    /// conflicts with has settled ([`Touches::must_wait`]), and a waiting
+    /// call holds no [`tool_concurrency`](Self::tool_concurrency) slot, so
+    /// later calls that conflict with nothing unsettled before them start
+    /// beside it. A call's footprint is what its tool says of it
+    /// ([`Tool::footprint`](crate::tool::Tool::footprint)), read from the
+    /// arguments the model sent, so a dispatch hook that rewrites them does
+    /// not change whom the call waits for. A tool that cannot say may change
+    /// anything ([`Touches::default`]). Off by default: calls start in call order
+    /// as slots free up. The setting is not saved with the run.
+    ///
+    /// [`Touches::must_wait`]: rig_core::tool::Touches::must_wait
+    /// [`Touches::default`]: rig_core::tool::Touches::default
+    pub fn ordered_by_footprint(mut self, ordered: bool) -> Self {
+        self.ordered = ordered;
+        self
+    }
+
     /// Set the retry budget for invalid tool-call recovery. Invalid tool-call
     /// retries also consume the total model-call budget.
     pub fn max_invalid_tool_call_retries(mut self, retries: usize) -> Self {
@@ -455,6 +454,7 @@ impl<O> AgentRunner<O> {
             tool_server_handle,
             tool_context,
             concurrency,
+            ordered,
             error_usage,
             output: replaced,
         } = self;
@@ -465,6 +465,7 @@ impl<O> AgentRunner<O> {
             tool_server_handle,
             tool_context,
             concurrency,
+            ordered,
             error_usage,
             output,
         };
@@ -497,14 +498,9 @@ impl AgentRunner {
         let usage = Arc::new(Mutex::new(Usage::default()));
         self.error_usage = Some(usage.clone());
         let result = self.run_under(ambient).await;
-        let observed = result.as_ref().map_or_else(
-            |_| {
-                *usage
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            },
-            |response| response.usage,
-        );
+        let observed = result
+            .as_ref()
+            .map_or_else(|_| *crate::lock(&usage), |response| response.usage);
         (result, observed)
     }
 
@@ -532,11 +528,7 @@ impl AgentRunner {
     /// The run-scoped hook context: minted once per run, shared by every
     /// hook event.
     pub(crate) fn hook_context(&self, is_streaming: bool) -> HookContext {
-        HookContext::new(
-            is_streaming,
-            self.config.name.clone(),
-            self.config.handlers.clone(),
-        )
+        HookContext::new(is_streaming, self.config.handlers.clone())
     }
 
     /// Drive the agent loop to completion, returning the aggregated
@@ -555,42 +547,22 @@ impl AgentRunner {
     }
 
     async fn run_under(self, ambient: tracing::Span) -> Result<PromptResponse, PromptError> {
-        let (agent_span, created_agent_span) = self.open_agent_span(ambient);
-        let hook_ctx = self.hook_context(false);
-        let run = self.build_run();
-
-        // Instrument the fold under the captured agent span, not the poller's span.
-        let record_telemetry_content = self.config.record_telemetry_content;
         // Boxed, so the futures awaiting the run stay small.
-        let mut driver = Box::pin(drive_agent(
-            self,
-            UnaryTurnSource::new(record_telemetry_content),
-            run,
-            agent_span.clone(),
-            created_agent_span,
-            hook_ctx,
-        ));
-        let fold = async move {
-            let mut response = None;
-            while let Some(item) = driver.next().await {
-                match item {
-                    Ok(DriveItem::Done(done)) => response = Some(done),
-                    Ok(DriveItem::Surfaced(_) | DriveItem::Projected(_)) => {}
-                    Err(err) => {
-                        // Drain through termination so engine teardown completes
-                        // rather than being dropped at the error yield.
-                        while driver.next().await.is_some() {}
-                        return Err(err);
-                    }
+        let mut driver = Box::pin(drive_agent(self, UnaryTurnSource::default(), ambient));
+        let mut response = None;
+        while let Some(item) = driver.next().await {
+            match item {
+                Ok(DriveItem::Done(done)) => response = Some(done),
+                Ok(DriveItem::Surfaced(_) | DriveItem::Live(_) | DriveItem::Projected(_)) => {}
+                Err(err) => {
+                    // Drain through termination so engine teardown completes
+                    // rather than being dropped at the error yield.
+                    while driver.next().await.is_some() {}
+                    return Err(err);
                 }
             }
-            response.ok_or_else(|| {
-                PromptError::Provider(ProviderError::Response(
-                    "agent run ended without producing a final response".to_string(),
-                ))
-            })
-        };
-        fold.instrument(agent_span).await
+        }
+        response.ok_or_else(no_final_response)
     }
 }
 
@@ -602,6 +574,13 @@ impl std::future::IntoFuture for AgentRunner {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.run())
     }
+}
+
+/// The error of a run that ended without a final response.
+pub(crate) fn no_final_response() -> PromptError {
+    PromptError::Provider(ProviderError::Response(
+        "agent run ended without producing a final response".to_string(),
+    ))
 }
 
 #[cfg(test)]

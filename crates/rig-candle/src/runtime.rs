@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::CandleError;
+#[cfg(not(target_family = "wasm"))]
+use rig_core::error::ProviderError;
 
 /// CPU execution state owned by a loaded model.
 ///
@@ -128,32 +130,15 @@ impl CancellationSignal {
     }
 }
 
+/// Signals cancellation when dropped. Cancelling a worker that has already
+/// finished is harmless, so the guard is never disarmed.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) struct CancelOnDrop {
-    signal: CancellationSignal,
-    armed: bool,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl CancelOnDrop {
-    pub(crate) fn new(signal: CancellationSignal) -> Self {
-        Self {
-            signal,
-            armed: true,
-        }
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
+pub(crate) struct CancelOnDrop(pub(crate) CancellationSignal);
 
 #[cfg(not(target_family = "wasm"))]
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if self.armed {
-            self.signal.cancel();
-        }
+        self.0.cancel();
     }
 }
 
@@ -165,25 +150,49 @@ pub(crate) fn check_cancellation(signal: &CancellationSignal) -> Result<(), Cand
     }
 }
 
+/// Capacity of the bounded channel between a blocking worker and its stream.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 8;
+
+/// Run `produce` on a blocking worker that holds `permit` until it exits,
+/// delivering its items through a bounded channel. A worker that fails to
+/// join delivers [`CandleError::BlockingTaskJoin`] as its last item.
+/// Dropping the returned stream signals cancellation to the worker.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn spawn_stream<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    produce: impl FnOnce(&CancellationSignal, &Sender<T>) + Send + 'static,
+) -> ReceiverStream<Result<T, ProviderError>> {
+    let cancellation = CancellationSignal::default();
+    let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
+    let producer = sender.clone();
+    let signal = cancellation.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        produce(&signal, &producer);
+        drop(permit);
+    });
+    tokio::spawn(async move {
+        if let Err(error) = task.await {
+            let error = CandleError::BlockingTaskJoin(error.to_string());
+            let _ = sender.send(Err(error.into())).await;
+        }
+    });
+    ReceiverStream {
+        receiver,
+        cancellation,
+    }
+}
+
+/// The sending half a [`spawn_stream`] producer delivers through.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) type Sender<T> = tokio::sync::mpsc::Sender<Result<T, ProviderError>>;
+
 /// A bounded channel's receiver as a stream. Dropping it signals
 /// cancellation to the worker that feeds it.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct ReceiverStream<T> {
     receiver: tokio::sync::mpsc::Receiver<T>,
     cancellation: CancellationSignal,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl<T> ReceiverStream<T> {
-    pub(crate) fn new(
-        receiver: tokio::sync::mpsc::Receiver<T>,
-        cancellation: CancellationSignal,
-    ) -> Self {
-        Self {
-            receiver,
-            cancellation,
-        }
-    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -205,14 +214,69 @@ impl<T> Drop for ReceiverStream<T> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-pub(crate) async fn acquire_concurrency(
+/// Validated admission gate shared by completion and pose models.
+/// Native builds enforce the limit through a Tokio semaphore; WASM builds
+/// run synchronously and keep a zero-sized placeholder.
+#[derive(Clone)]
+pub(crate) struct ConcurrencyGate {
+    #[cfg(not(target_family = "wasm"))]
     semaphore: Arc<tokio::sync::Semaphore>,
-) -> Result<tokio::sync::OwnedSemaphorePermit, CandleError> {
-    semaphore
-        .acquire_owned()
-        .await
-        .map_err(|_| CandleError::ConcurrencyControllerClosed)
+    #[cfg(target_family = "wasm")]
+    _private: (),
+}
+
+impl ConcurrencyGate {
+    pub(crate) const DEFAULT_LIMIT: usize = 1;
+
+    pub(crate) fn new(limit: usize) -> Result<Self, CandleError> {
+        if limit == 0 {
+            return Err(CandleError::InvalidConcurrencyLimit);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if limit > tokio::sync::Semaphore::MAX_PERMITS {
+                return Err(CandleError::InvalidConcurrencyLimit);
+            }
+            Ok(Self {
+                semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
+            })
+        }
+        #[cfg(target_family = "wasm")]
+        Ok(Self { _private: () })
+    }
+
+    pub(crate) fn check_open(&self) -> Result<(), CandleError> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.semaphore.is_closed() {
+            return Err(CandleError::ConcurrencyControllerClosed);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, CandleError> {
+        Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| CandleError::ConcurrencyControllerClosed)
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+impl ConcurrencyGate {
+    pub(crate) fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    pub(crate) fn close(&self) {
+        self.semaphore.close();
+    }
+
+    pub(crate) fn try_acquire(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
+        Arc::clone(&self.semaphore).try_acquire_owned()
+    }
 }
 
 impl RuntimeDevice {

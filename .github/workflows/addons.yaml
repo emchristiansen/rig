@@ -36,11 +36,11 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           save-if: false
-      - run: cargo fmt -p rig-live -p rig-webrtc -p rig-codex -- --check
+      - run: cargo fmt -p rig-live -p rig-live-webrtc -p rig-codex -- --check
       - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p rig-live -p rig-webrtc -p rig-codex --all-features --all-targets -- -D warnings
+        run: cargo clippy --locked -p rig-live -p rig-live-webrtc -p rig-codex --all-features --all-targets -- -D warnings
       - if: ${{ !cancelled() }}
-        run: cargo test --locked -p rig-live -p rig-webrtc -p rig-codex --all-features
+        run: cargo test --locked -p rig-live -p rig-live-webrtc -p rig-codex --all-features
       - if: ${{ !cancelled() }}
         run: cargo test --locked -p rig-codex
       - if: ${{ !cancelled() }}

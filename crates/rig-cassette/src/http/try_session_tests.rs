@@ -83,6 +83,7 @@ fn answer(index: usize) -> CassetteInteraction {
             body: Some(json!({ "answer": index }).to_string()),
             body_encoding: BodyEncoding::Utf8,
             withheld: None,
+            link: None,
         },
     }
 }
@@ -224,6 +225,31 @@ async fn an_interaction_the_server_cannot_serve_is_an_error() {
 }
 
 #[tokio::test]
+async fn a_response_with_more_headers_than_a_header_map_holds_is_an_error() {
+    let scratch = Scratch::new();
+    let mut crowded = answer(1);
+    crowded
+        .then
+        .header
+        .extend((0..=1 << 15).map(|index| NameValue {
+            name: format!("x-header-{index}"),
+            value: "value".into(),
+        }));
+    scratch.write_fixture(&serialize_cassette_interactions(&[answer(0), crowded]));
+
+    let error = scratch
+        .try_start(CassetteMode::Replay)
+        .await
+        .expect_err("the second response has too many headers");
+
+    assert!(
+        matches!(&error, CassetteError::InvalidInteraction { index: 1, reason, .. }
+            if reason.contains("too many response headers")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn malformed_clock_readings_are_an_error() {
     let scratch = Scratch::new();
     let fixture = scratch.write_answers(1);
@@ -236,6 +262,23 @@ async fn malformed_clock_readings_are_an_error() {
 
     assert!(
         matches!(&error, CassetteError::MalformedClock { sidecar, .. }
+            if *sidecar == clock_sidecar(&fixture)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_clock_readings_are_an_error() {
+    let scratch = Scratch::new();
+    let fixture = scratch.write_answers(1);
+    fs::write(clock_sidecar(&fixture), [0xff, 0xfe]).expect("write invalid utf-8 clock");
+
+    let error = scratch
+        .try_start(CassetteMode::Replay)
+        .await
+        .expect_err("non-utf-8 clock sidecar must surface an error, not be treated as absent");
+    assert!(
+        matches!(&error, CassetteError::UnreadableClock { sidecar, .. }
             if *sidecar == clock_sidecar(&fixture)),
         "{error:?}"
     );

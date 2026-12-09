@@ -19,7 +19,7 @@ use rig_core::completion::Message;
 use rig_core::conversation::pairing::safe_start;
 use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 
-use crate::{HeuristicTokenCounter, TokenCounter};
+use crate::message_estimate;
 
 /// Where the newest messages a request sends start.
 pub trait Recent: WasmCompatSend + WasmCompatSync {
@@ -38,41 +38,32 @@ impl Recent for LastMessages {
     }
 }
 
-/// The newest messages within `max_tokens`, as `counter` counts them:
-/// walking back from the newest, it stops before the first message that
-/// does not fit.
+/// The newest messages within `max_tokens`, as [`message_estimate`] counts
+/// them: walking back from the newest, it stops before the first
+/// message that does not fit.
 #[derive(Clone, Copy, Debug)]
-pub struct TokenBudget<C: TokenCounter = HeuristicTokenCounter> {
+pub struct TokenBudget {
     /// The budget.
     pub max_tokens: usize,
-    /// How a message is counted.
-    pub counter: C,
 }
 
 impl TokenBudget {
-    /// A budget of `max_tokens`, counted by the default
-    /// [`HeuristicTokenCounter`].
+    /// A budget of `max_tokens`.
     pub fn new(max_tokens: usize) -> Self {
-        Self {
-            max_tokens,
-            counter: HeuristicTokenCounter::default(),
-        }
+        Self { max_tokens }
     }
 }
 
-impl<C: TokenCounter> Recent for TokenBudget<C> {
+impl Recent for TokenBudget {
     fn start(&self, messages: &[Arc<Message>]) -> usize {
-        let mut budget = self.max_tokens;
-        let mut start = messages.len();
-        for (index, message) in messages.iter().enumerate().rev() {
-            let cost = self.counter.count(message);
-            if cost > budget {
-                break;
-            }
-            budget -= cost;
-            start = index;
-        }
-        start
+        let fits = messages
+            .iter()
+            .rev()
+            .scan(self.max_tokens, |left, message| {
+                *left = left.checked_sub(message_estimate(message))?;
+                Some(())
+            });
+        messages.len() - fits.count()
     }
 }
 

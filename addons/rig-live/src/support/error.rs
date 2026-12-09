@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 pub use rig_core::ProviderResponseError;
 pub use rig_core::error::{
     BoxError, EncodeError, ErrorKind, ErrorReport, ProviderError, retryable_status,
-    transient_transport,
 };
 
 /// A server event that failed to decode, with what was kept of it.

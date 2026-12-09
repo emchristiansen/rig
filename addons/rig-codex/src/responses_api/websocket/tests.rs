@@ -29,7 +29,7 @@ fn test_wire(base_url: &str) -> CodexResponses {
 fn anonymous_wire(base_url: &str) -> CodexResponses {
     CodexResponses::new(Responses::new(
         OpenAIConfig::with_key(&chatgpt::DIALECT, "test-key").with_base_url(base_url),
-        chatgpt::GPT_5_3_CODEX,
+        "gpt-5.3-codex",
     ))
     .expect("the ChatGPT dialect speaks the Codex contract")
 }

@@ -70,8 +70,8 @@ const SUGGESTIONS: usize = 5;
 /// The listed ids `model` may be a dated snapshot of, longest first: each
 /// prefix of `model` that is followed by `-20` and two more digits.
 pub(super) fn snapshot_bases(model: &str) -> impl Iterator<Item = &str> {
-    let mut bases: Vec<&str> = model
-        .match_indices("-20")
+    model
+        .rmatch_indices("-20")
         .filter(|(at, _)| {
             model
                 .get(at + 3..at + 5)
@@ -79,9 +79,6 @@ pub(super) fn snapshot_bases(model: &str) -> impl Iterator<Item = &str> {
         })
         .filter_map(|(at, _)| model.get(..at))
         .filter(|base| !base.is_empty())
-        .collect();
-    bases.reverse();
-    bases.into_iter()
 }
 
 /// Up to [`SUGGESTIONS`] references from `candidates` close to `reference`,
@@ -135,6 +132,27 @@ fn closest<'a>(
     close.sort();
     close.truncate(SUGGESTIONS);
     close.into_iter().map(|(_, candidate)| candidate).collect()
+}
+
+/// The name in `names` closest to `word` by [`edit_distance`], if within a
+/// quarter of `word`'s length (at least one edit), so a typo finds its name
+/// and a different word (`output` for `input`) finds none. Ties go to the
+/// name that sorts first.
+///
+/// ```
+/// use rig_core::catalog::closest_name;
+///
+/// assert_eq!(closest_name("raed", ["read", "write"]), Some("read"));
+/// assert_eq!(closest_name("output", ["input"]), None);
+/// ```
+pub fn closest_name<'a>(word: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let limit = (word.chars().count() / 4).max(1);
+    names
+        .into_iter()
+        .map(|name| (edit_distance(word, name), name))
+        .filter(|(distance, _)| *distance <= limit)
+        .min()
+        .map(|(_, name)| name)
 }
 
 /// The edit distance between `a` and `b`, by character: insertions,

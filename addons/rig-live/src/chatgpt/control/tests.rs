@@ -7,7 +7,6 @@ use rig_core::http_client::{self, NoBody, Request};
 use rig_core::providers::chatgpt;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
-use rig_core::ws_client::CloseFrame;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +20,7 @@ struct State {
     closed: usize,
     handshakes: Vec<Request<NoBody>>,
     /// Scripted outcomes of the next sends, then of the next closes;
-    /// `Succeed` once each list is empty.
+    /// a successful flush once each list is empty.
     send_outcomes: VecDeque<Outcome>,
     close_outcomes: VecDeque<Outcome>,
 }
@@ -29,9 +28,8 @@ struct State {
 /// How one scripted send or close ends.
 #[derive(Clone, Copy, Debug)]
 enum Outcome {
-    Succeed,
     Fail,
-    /// Never completes, so a caller can only drop it.
+    /// The first flush is pending.
     Hang,
 }
 
@@ -64,19 +62,25 @@ impl Scripted {
     }
 }
 
-impl WebSocketConnection for Scripted {
-    fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, http_client::Result<()>> {
-        let Frame::Text(text) = frame else {
-            panic!("the control socket writes text frames only, got {frame:?}");
+impl Scripted {
+    fn socket(&self) -> WebSocket {
+        let sink = ScriptedSink {
+            backend: self.clone(),
+            pending: None,
+            delay_flush: false,
         };
-        let mut state = self.state();
-        match state.send_outcomes.pop_front().unwrap_or(Outcome::Succeed) {
-            Outcome::Succeed => {
-                state.sent.push(text);
-                Box::pin(std::future::ready(Ok(())))
-            }
-            Outcome::Fail => Box::pin(std::future::ready(Err(scripted_error()))),
-            Outcome::Hang => Box::pin(std::future::pending()),
+        let stream = futures::stream::unfold(self.clone(), |mut scripted| async move {
+            scripted
+                .recv()
+                .await
+                .transpose()
+                .map(|frame| (frame, scripted))
+        });
+        WebSocket {
+            status: http::StatusCode::SWITCHING_PROTOCOLS,
+            headers: http::HeaderMap::new(),
+            sink: Box::pin(sink),
+            stream: Box::pin(stream),
         }
     }
 
@@ -84,21 +88,67 @@ impl WebSocketConnection for Scripted {
         let frame = self.state().inbound.pop_front();
         Box::pin(std::future::ready(Ok(frame)))
     }
+}
 
-    fn close(
-        &mut self,
-        _frame: Option<CloseFrame>,
-    ) -> WasmBoxedFuture<'_, http_client::Result<()>> {
-        let mut state = self.state();
-        state.close_calls += 1;
-        match state.close_outcomes.pop_front().unwrap_or(Outcome::Succeed) {
-            Outcome::Succeed => {
-                state.closed += 1;
-                Box::pin(std::future::ready(Ok(())))
+struct ScriptedSink {
+    backend: Scripted,
+    pending: Option<Frame>,
+    delay_flush: bool,
+}
+
+impl futures::Sink<Frame> for ScriptedSink {
+    type Error = http_client::Error;
+
+    fn poll_ready(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<http_client::Result<()>> {
+        self.poll_flush(cx)
+    }
+
+    fn start_send(mut self: std::pin::Pin<&mut Self>, frame: Frame) -> http_client::Result<()> {
+        let outcome = {
+            let mut state = self.backend.state();
+            match frame {
+                Frame::Close(_) => {
+                    state.close_calls += 1;
+                    state.close_outcomes.pop_front()
+                }
+                Frame::Text(_) => state.send_outcomes.pop_front(),
+                _ => panic!("unexpected frame: {frame:?}"),
             }
-            Outcome::Fail => Box::pin(std::future::ready(Err(scripted_error()))),
-            Outcome::Hang => Box::pin(std::future::pending()),
+        };
+        match outcome {
+            Some(Outcome::Fail) => return Err(scripted_error()),
+            Some(Outcome::Hang) => self.delay_flush = true,
+            None => {}
         }
+        self.pending = Some(frame);
+        Ok(())
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<http_client::Result<()>> {
+        if std::mem::take(&mut self.delay_flush) {
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        match self.pending.take() {
+            Some(Frame::Text(text)) => self.backend.state().sent.push(text),
+            Some(Frame::Close(_)) => self.backend.state().closed += 1,
+            Some(other) => panic!("unexpected frame: {other:?}"),
+            None => {}
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<http_client::Result<()>> {
+        self.poll_flush(cx)
     }
 }
 
@@ -107,10 +157,9 @@ impl WebSocketClientExt for Scripted {
         &self,
         request: Request<NoBody>,
         _options: ConnectOptions,
-    ) -> impl Future<Output = http_client::Result<BoxedWebSocketConnection>> + WasmCompatSend {
+    ) -> impl Future<Output = http_client::Result<WebSocket>> + WasmCompatSend {
         self.state().handshakes.push(request);
-        let connection: BoxedWebSocketConnection = Box::new(self.clone());
-        std::future::ready(Ok(connection))
+        std::future::ready(Ok(self.socket()))
     }
 }
 
@@ -182,7 +231,7 @@ async fn events_arrive_typed_until_the_server_ends_the_socket() {
 #[tokio::test]
 async fn a_close_frame_ends_the_stream() {
     let backend = Scripted::with([Frame::Close(None)]);
-    let mut socket = ControlSocket::from_connection(Box::new(backend), call_id());
+    let mut socket = ControlSocket::from_connection(backend.socket(), call_id());
     assert!(matches!(socket.next_event().await, Ok(None)));
 }
 
@@ -191,7 +240,7 @@ async fn a_close_frame_ends_the_stream() {
 #[tokio::test]
 async fn appends_are_chunked_and_close_is_sent_once() {
     let backend = Scripted::default();
-    let mut socket = ControlSocket::from_connection(Box::new(backend.clone()), call_id());
+    let mut socket = ControlSocket::from_connection(backend.socket(), call_id());
     socket
         .append_delegation_context("item_1", Some(ContextChannel::Speakable), &"a".repeat(501))
         .await
@@ -237,7 +286,7 @@ fn sent_kinds(backend: &Scripted) -> Vec<String> {
 async fn a_failed_session_close_send_still_closes_the_transport() {
     let backend = Scripted::default();
     backend.state().send_outcomes.push_back(Outcome::Fail);
-    let mut socket = ControlSocket::from_connection(Box::new(backend.clone()), call_id());
+    let mut socket = ControlSocket::from_connection(backend.socket(), call_id());
 
     assert!(socket.close().await.is_err(), "the send error is reported");
     assert_eq!(backend.state().closed, 1, "the transport closed anyway");
@@ -253,7 +302,7 @@ async fn a_failed_session_close_send_still_closes_the_transport() {
 async fn a_failed_transport_close_is_retried() {
     let backend = Scripted::default();
     backend.state().close_outcomes.push_back(Outcome::Fail);
-    let mut socket = ControlSocket::from_connection(Box::new(backend.clone()), call_id());
+    let mut socket = ControlSocket::from_connection(backend.socket(), call_id());
 
     assert!(socket.close().await.is_err());
     assert_eq!(backend.state().closed, 0);
@@ -274,7 +323,7 @@ async fn a_failed_transport_close_is_retried() {
 async fn a_close_cancelled_during_the_send_is_completed_by_a_retry() {
     let backend = Scripted::default();
     backend.state().send_outcomes.push_back(Outcome::Hang);
-    let mut socket = ControlSocket::from_connection(Box::new(backend.clone()), call_id());
+    let mut socket = ControlSocket::from_connection(backend.socket(), call_id());
 
     assert!(futures::FutureExt::now_or_never(socket.close()).is_none());
     assert_eq!(backend.state().close_calls, 0);
@@ -283,19 +332,19 @@ async fn a_close_cancelled_during_the_send_is_completed_by_a_retry() {
     assert_eq!(backend.state().closed, 1);
 }
 
-/// A close dropped during the transport close retries only that step.
+/// A close dropped during the transport flush resumes the same frame.
 #[tokio::test]
 async fn a_close_cancelled_during_the_transport_close_is_completed_by_a_retry() {
     let backend = Scripted::default();
     backend.state().close_outcomes.push_back(Outcome::Hang);
-    let mut socket = ControlSocket::from_connection(Box::new(backend.clone()), call_id());
+    let mut socket = ControlSocket::from_connection(backend.socket(), call_id());
 
     assert!(futures::FutureExt::now_or_never(socket.close()).is_none());
     assert_eq!(backend.state().close_calls, 1);
     assert_eq!(backend.state().closed, 0);
     socket.close().await.expect("the retry completes");
     assert_eq!(sent_kinds(&backend), ["session.close"]);
-    assert_eq!(backend.state().close_calls, 2);
+    assert_eq!(backend.state().close_calls, 1);
     assert_eq!(backend.state().closed, 1);
 }
 
@@ -305,7 +354,7 @@ async fn a_close_cancelled_during_the_transport_close_is_completed_by_a_retry() 
 async fn a_binary_frame_that_is_not_utf8_keeps_its_bytes() {
     let received = vec![b'{', 0xff, 0xfe, b'}'];
     let backend = Scripted::with([Frame::Binary(bytes::Bytes::from(received.clone()))]);
-    let mut socket = ControlSocket::from_connection(Box::new(backend), call_id());
+    let mut socket = ControlSocket::from_connection(backend.socket(), call_id());
 
     let error = socket.next_event().await.expect_err("the frame is refused");
     let corrupt = error.corrupt_frame().expect("a corrupt frame");
@@ -401,7 +450,7 @@ async fn a_text_frame_that_does_not_decode_keeps_its_text_and_decode_error() {
         Frame::Text(malformed.into()),
         Frame::Text("not json".into()),
     ]);
-    let mut socket = ControlSocket::from_connection(Box::new(backend), call_id());
+    let mut socket = ControlSocket::from_connection(backend.socket(), call_id());
 
     let error = socket.next_event().await.expect_err("the frame is refused");
     let corrupt = error.corrupt_frame().expect("a corrupt frame");
@@ -439,7 +488,7 @@ async fn a_text_frame_that_does_not_decode_keeps_its_text_and_decode_error() {
 async fn a_binary_frame_that_is_not_utf8_is_in_the_source_chain() {
     let received = vec![b'{', 0xff, 0xfe, b'}'];
     let backend = Scripted::with([Frame::Binary(bytes::Bytes::from(received.clone()))]);
-    let mut socket = ControlSocket::from_connection(Box::new(backend), call_id());
+    let mut socket = ControlSocket::from_connection(backend.socket(), call_id());
 
     let error = socket.next_event().await.expect_err("the frame is refused");
     let corrupt = error.corrupt_frame().expect("a corrupt frame");

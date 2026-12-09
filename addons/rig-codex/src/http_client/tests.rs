@@ -85,7 +85,7 @@ fn body_json(request: &CapturedHttpRequest) -> Value {
 async fn through(wire: &CodexResponses, request: Request<Bytes>) -> Result<CapturedHttpRequest> {
     let transport = refusing();
     let client = CodexHttpClient::new(transport.clone(), wire.clone());
-    client.send::<Bytes, Bytes>(request).await?;
+    client.send(request.map(RequestBody::from)).await?;
     let mut requests = transport.requests();
     assert_eq!(requests.len(), 1);
     Ok(requests.remove(0))
@@ -261,11 +261,11 @@ async fn a_wire_without_a_caller_identity_sends_nothing() {
     let wire = anonymous();
     let client = CodexHttpClient::new(transport.clone(), wire.clone());
     let request = json_post().body(Bytes::from_static(b"{}")).expect("builds");
-    let Err(error) = client.send::<Bytes, Bytes>(request).await else {
+    let Err(error) = client.send(request.map(RequestBody::from)).await else {
         panic!("no caller identity, no request");
     };
     match error {
-        Error::Instance(inner) => assert_eq!(
+        Error::Permanent(inner) => assert_eq!(
             inner.downcast_ref::<MissingCallerIdentity>(),
             Some(&MissingCallerIdentity { dialect: "chatgpt" })
         ),
@@ -410,7 +410,7 @@ async fn a_json_body_the_codex_wire_did_not_encode_is_refused() {
     let request = foreign_json_post()
         .body(Bytes::from_static(br#"{"model":"gpt-5.4","input":[]}"#))
         .expect("builds");
-    let Err(Error::Instance(inner)) = client.send::<Bytes, Bytes>(request).await else {
+    let Err(Error::Permanent(inner)) = client.send(request.map(RequestBody::from)).await else {
         panic!("a body another wire encoded must be refused");
     };
     assert!(matches!(

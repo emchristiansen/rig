@@ -30,9 +30,9 @@ pub(crate) const USAGE: &str = "\
                               price every attempt in the ledger
   cassette scan [--base REF] [<fixture>...]
                               scan changed fixtures for credentials and account data
-  cassette goldens [--test TARGET]...
+  cassette goldens [--test SUITE]...
                               regenerate effect goldens from replay
-  cassette snapshots [--check] [--test TARGET]...
+  cassette snapshots [--check] [--test SUITE]...
                               rewrite the request snapshots from replay, or
                               with --check fail when a request differs from one
   cassette acceptance [--check]
@@ -55,6 +55,35 @@ pub(crate) fn attempt_root(root: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
         .map_or_else(|| root.join("target"), |dir| current.join(dir))
         .join("cassette-attempts")
+}
+
+/// `cargo nextest run` over the cassette package in `root` with the features
+/// every cassette run builds, then `args`.
+fn nextest(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("cargo");
+    command.current_dir(root).args([
+        "nextest",
+        "run",
+        "--locked",
+        "-p",
+        "rig-cassette",
+        "--features",
+        "http,agent,bedrock",
+    ]);
+    command.args(args);
+    command
+}
+
+/// A replay of `suites`, every suite when empty, with no retries that runs
+/// to the end.
+fn replay(root: &Path, suites: &[String]) -> Command {
+    let mut command = nextest(root, &["--retries", "0", "--no-fail-fast"]);
+    command.env("RIG_PROVIDER_TEST_MODE", "replay");
+    if !suites.is_empty() {
+        let filter = crate::support::suite_filter(suites);
+        command.args(["--test", "integration", "-E", &filter]);
+    }
+    command
 }
 
 pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<(), String> {

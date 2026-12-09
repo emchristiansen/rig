@@ -453,7 +453,8 @@ async fn refusal_content_part_frames_are_no_ops_and_refusal_text_streams() {
 /// The `max_output_tokens`-mid-tool-call shape: `arguments_delta` frames
 /// stream partial JSON and the done item restates the same truncated bytes.
 /// Whether or not fragments preceded the restatement, the call keeps what
-/// its arguments state, with the text they arrived as.
+/// its arguments state, with the text they arrived as. It ends with the
+/// reply, which the output limit ended.
 #[test]
 fn a_cut_off_call_keeps_what_its_arguments_state() {
     let delta = json!({
@@ -476,7 +477,11 @@ fn a_cut_off_call_keeps_what_its_arguments_state() {
             "status": "incomplete"
         },
     });
-    for events in [vec![delta, done.clone()], vec![done]] {
+    let mut response = sample_response("incomplete");
+    response["incomplete_details"] = json!({"reason": "max_output_tokens"});
+    response["output"] = json!([done["item"]]);
+    let end = json!({"type": "response.incomplete", "sequence_number": 3, "response": response});
+    for events in [vec![delta, done.clone(), end.clone()], vec![done, end]] {
         let decoded = decoded_body(&body_of(&events));
         let calls: Vec<_> = decoded
             .ended()
@@ -1170,7 +1175,7 @@ fn every_documented_status_maps_explicitly() {
     let incomplete =
         |reason: &str| json!({"status": "incomplete", "incomplete_details": {"reason": reason}});
     let failed = |status: &str| json!({"status": status, "error": {"code": "server_error", "message": "boom"}});
-    let cases: [(serde_json::Value, Option<FinishReason>, bool); 11] = [
+    let cases: [(serde_json::Value, Option<FinishReason>, bool); 13] = [
         (
             json!({"status": "completed"}),
             Some(FinishReason::Stop),
@@ -1188,17 +1193,27 @@ fn every_documented_status_maps_explicitly() {
         ),
         (
             incomplete("max_tool_calls"),
-            Some(FinishReason::Other("incomplete: max_tool_calls".into())),
+            Some(FinishReason::Other("max_tool_calls".into())),
+            true,
+        ),
+        (
+            incomplete("max_messages"),
+            Some(FinishReason::Other("max_messages".into())),
+            true,
+        ),
+        (
+            incomplete("steered"),
+            Some(FinishReason::Other("steered".into())),
+            true,
+        ),
+        (
+            incomplete("interrupted"),
+            Some(FinishReason::Other("interrupted".into())),
             true,
         ),
         (
             json!({"status": "incomplete"}),
             Some(FinishReason::Other("incomplete".into())),
-            true,
-        ),
-        (
-            failed("failed"),
-            Some(FinishReason::Other("failed".into())),
             true,
         ),
         (
@@ -1536,6 +1551,52 @@ fn response_incomplete_is_incomplete_whatever_its_status_says() {
     }
 }
 
+/// `response.completed` is a completed turn when its body states a status
+/// still in flight, and keeps an `incomplete`, `failed` or `cancelled` status
+/// its body states, in the decoder and the rebuilt document alike.
+#[test]
+fn response_completed_keeps_a_terminal_status_its_body_states() {
+    use crate::message::StopReason;
+    let cases = [
+        ("in_progress", None, "completed"),
+        ("queued", None, "completed"),
+        (
+            "incomplete",
+            Some(("incomplete_details", json!({"reason": "max_output_tokens"}))),
+            "incomplete",
+        ),
+        (
+            "failed",
+            Some(("error", json!({"code": "server_error", "message": "boom"}))),
+            "failed",
+        ),
+        ("cancelled", None, "cancelled"),
+    ];
+    for (stated, detail, status) in cases {
+        let mut response = sample_response(stated);
+        response["output"] = json!([message("msg_1", "done")]);
+        if let Some((key, value)) = detail {
+            response[key] = value;
+        }
+        let events = [
+            item_done(0, 1, message("msg_1", "done")),
+            json!({"type": "response.completed", "sequence_number": 2, "response": response}),
+        ];
+        let stop = decode(Mode::Streaming, frames(&events)).stop();
+        match status {
+            "completed" => assert_eq!(stop, StopReason::Stop, "{stated}"),
+            "incomplete" => assert_eq!(stop, StopReason::Length, "{stated}"),
+            _ => assert!(stop.is_failure(), "{stated}: {stop:?}"),
+        }
+        let document = crate::wire::document::rebuild(
+            &ResponsesDecoder::default(),
+            super::document::Response::default(),
+            frames(&events),
+        );
+        assert_eq!(document["status"], status, "{stated}");
+    }
+}
+
 /// The compact shape of a decoded stream's events: each event's part and
 /// payload.
 fn call_events(decoded: &Decoded<Completion>) -> Vec<String> {
@@ -1828,6 +1889,91 @@ fn a_reported_cost_is_its_total_in_usd() {
         usage(json!({ "cost": "0.25" })),
         Some(Cost::from_total(0.25))
     );
+    // Non-integer ticks count, and a reported `cost` comes before ticks.
+    assert_eq!(
+        usage(json!({ "cost_in_usd_ticks": 1.5e8 })),
+        Some(Cost::from_total(0.015))
+    );
+    assert_eq!(
+        usage(json!({ "cost": 0.25, "cost_in_usd_ticks": 184_183_500 })),
+        Some(Cost::from_total(0.25))
+    );
     assert_eq!(usage(json!({ "cost": null })), None);
     assert_eq!(usage(json!({})), None);
+}
+
+/// A call the provider states `incomplete` in a reply that completes is
+/// not a cut-off call: the reply's end says no limit cut it. It stays a
+/// call with what its arguments state, and the turn is not a failure.
+#[test]
+fn an_incomplete_call_in_a_completed_reply_is_not_unfinished() {
+    let call = json!({
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "add",
+        "arguments": "{\"x\":481",
+        "status": "incomplete"
+    });
+    let mut response = sample_response("completed");
+    response["output"] = json!([call]);
+    let events = [
+        item_done(0, 1, call.clone()),
+        json!({"type": "response.completed", "sequence_number": 2, "response": response}),
+    ];
+    let response = decode(Mode::Streaming, frames(&events));
+    assert_eq!(
+        response.unfinished_calls().count(),
+        0,
+        "{:?}",
+        response.choice
+    );
+    assert!(!response.stop().is_failure(), "{:?}", response.stop());
+    assert_eq!(response.tool_calls().count(), 1, "{:?}", response.choice);
+}
+
+/// A whole body that states `failed` and holds the provider's error is that
+/// error, classified as the stream's `response.failed` is: a rate limit is
+/// transient in both.
+#[test]
+fn a_failed_unary_body_is_the_provider_error_its_stream_event_is() {
+    let mut body = sample_response("failed");
+    body["error"] = json!({"code": "rate_limit_exceeded", "message": "slow down"});
+    let event = json!({"type": "response.failed", "sequence_number": 1, "response": body});
+    let report = |mode, frame: &serde_json::Value| {
+        let decoded = crate::test_utils::decode_reply(
+            &wire(),
+            &CompletionRequest::new("hello"),
+            mode,
+            vec![WireFrame::Text(frame.to_string())],
+            serde_json::Value::Null,
+        );
+        ErrorReport::from(&decoded.expect_err("a failed reply is an error"))
+    };
+    let (unary, streamed) = (report(Mode::Unary, &body), report(Mode::Streaming, &event));
+    assert_eq!(unary.kind, ErrorKind::ProviderResponse);
+    assert_eq!(unary.code.as_deref(), Some("rate_limit_exceeded"));
+    assert!(unary.retryable, "{unary:?}");
+    assert_eq!(
+        (unary.kind, &unary.code, unary.retryable, unary.http_status),
+        (
+            streamed.kind,
+            &streamed.code,
+            streamed.retryable,
+            streamed.http_status
+        )
+    );
+    let preserved: serde_json::Value = serde_json::from_str(
+        unary
+            .provider_response_body()
+            .expect("the provider's body is kept"),
+    )
+    .expect("the body is JSON");
+    assert_eq!(preserved, body);
+
+    // A failed unary reply that did produce output still folds into a failed
+    // completion so history conformance can inspect and drop it explicitly.
+    body["output"] = json!([message("msg_1", "partial")]);
+    let folded = decode(Mode::Unary, frames(&[body]));
+    assert!(folded.stop().is_failure(), "{:?}", folded.stop());
 }

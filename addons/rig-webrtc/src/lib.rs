@@ -23,7 +23,7 @@
 //! use rig_core::providers::openai::OpenAIConfig;
 //! use rig_live::chatgpt as realtime;
 //! use rig_live::support::{CallerIdentity, CodexIdentity};
-//! use rig_webrtc::{LivePeer, OpusPacket, PeerEvent};
+//! use rig_live_webrtc::{LivePeer, OpusPacket, PeerEvent};
 //!
 //! # async fn example(
 //! #     identity: CallerIdentity,
@@ -79,7 +79,7 @@
 
 #[cfg(target_family = "wasm")]
 compile_error!(
-    "rig-webrtc is native-only (webrtc-rs binds UDP and TCP sockets on tokio); a browser peer \
+    "rig-live-webrtc is native-only (webrtc-rs binds UDP and TCP sockets on tokio); a browser peer \
      uses the browser's own RTCPeerConnection."
 );
 

@@ -1,45 +1,28 @@
-//! Edge matrix for the streamed terminal's `stop_sequence`.
+//! The streamed terminal's `stop_sequence` on Anthropic.
 //!
-//! # The bug
-//!
-//! Anthropic's terminal `message_delta` reports *which* of the caller's
-//! `stop_sequences` matched:
+//! Anthropic's terminal `message_delta` reports which of the caller's
+//! `stop_sequences` matched, and strips the matched sequence from the text,
+//! so the wire frame is the only place the value exists. The streamed
+//! terminal record must carry it, as the blocking
+//! `CompletionResponse::stop_sequence` does.
 //!
 //! ```text
 //! {"delta":{"stop_details":null,"stop_reason":"stop_sequence","stop_sequence":"charlie"},...}
 //! ```
 //!
-//! The decoder read that field and then dropped it: the terminal record
-//! had no slot for it, so the streamed terminal
-//! answered a request with strictly less than the blocking response answered
-//! the same request with (`CompletionResponse::stop_sequence` has carried it
-//! all along).
-//! Anthropic strips the matched sequence from the text, so the wire frame is
-//! the only place the value exists — a streamed caller could learn that *a*
-//! sequence fired and never which one.
-//!
-//! # Matrix
-//!
-//! Every row is a recorded live cell unless marked otherwise. `expected` is the
-//! terminal record's `stop_sequence`. Every recorded cell also re-derives its
-//! premise from its own fixture bytes (see
-//! [`assert_recorded_terminal_stop_sequence`]) so a cell whose provider turn
-//! stopped producing the shape it is about fails instead of passing vacuously.
-//!
-//! | # | Cell | Dimension | expected | Status |
-//! |---|------|-----------|----------|--------|
-//! | 16 | `raw_with_tools_sequence_fires` | tools advertised | `charlie` | recorded |
-//! | 18 | `raw_with_preamble_sequence_fires` | system prompt present | `charlie` | recorded |
+//! Every cell re-derives its premise from its own fixture bytes with
+//! [`assert_recorded_terminal_stop_sequence`], so a provider turn that
+//! stops producing the shape fails instead of passing vacuously.
 
 use futures::StreamExt;
-use rig::completion::{CompletionRequest, ToolDefinition};
+use rig::completion::{CompletionRequest, CompletionResponse, ToolDefinition};
 use rig::driver::Model;
 use rig::providers::anthropic;
-use rig::providers::anthropic::extension::{AnthropicExt, AnthropicExtras};
+use rig::providers::anthropic::extension::reply;
 use rig::providers::anthropic::wire::Messages;
 use serde_json::json;
 
-use super::super::support::with_anthropic_stop_sequence_cassette;
+use super::super::support::with_anthropic_cassette;
 
 type AnthropicModel = Model<Messages>;
 
@@ -61,22 +44,18 @@ fn weather_tool() -> ToolDefinition {
     }
 }
 
-/// Drain a provider-native stream and return its terminal record's extras.
-async fn terminal_extras(model: &AnthropicModel, request: CompletionRequest) -> AnthropicExtras {
+/// Drain a provider-native stream and return its terminal record.
+async fn terminal_record(model: &AnthropicModel, request: CompletionRequest) -> CompletionResponse {
     let mut stream = model
         .stream(request)
         .expect("stop-sequence stream should open");
     while let Some(item) = stream.next().await {
         item.expect("stream item should not error");
     }
-    let record = stream
+    stream
         .finish()
         .await
-        .expect("stream should yield a terminal record");
-    record
-        .extras::<AnthropicExt>()
-        .expect("the terminal record comes from Anthropic")
-        .expect("the terminal record decodes")
+        .expect("stream should yield a terminal record")
 }
 
 /// Assert the terminal record a streamed cell produced.
@@ -86,17 +65,18 @@ async fn terminal_extras(model: &AnthropicModel, request: CompletionRequest) -> 
 /// record mode the fixture is written by `finish_after_test`, so an in-body
 /// read would assert against the previous recording.
 fn assert_terminal(
-    terminal: &AnthropicExtras,
+    terminal: &CompletionResponse,
     expected_sequence: Option<&str>,
     expected_reason: &str,
 ) {
+    let read = |key| terminal.extra(key).expect("the terminal record decodes");
     assert_eq!(
-        terminal.stop_sequence.as_deref(),
+        read(reply::STOP_SEQUENCE).as_deref(),
         expected_sequence,
         "the terminal record must carry the sequence the wire reported"
     );
     assert_eq!(
-        terminal.stop_reason.as_deref(),
+        read(reply::STOP_REASON).as_deref(),
         Some(expected_reason),
         "unexpected stop reason"
     );
@@ -165,24 +145,12 @@ pub(super) fn assert_recorded_terminal_stop_sequence(scenario: &str, expected: O
 }
 
 // ---------------------------------------------------------------------------
-// 1–5: which sequence fired
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// 6–10: sequence content shapes that must survive verbatim
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// 11–14: controls — every other terminal must report no sequence
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// 15–20: interaction with the rest of the request surface
+// Interaction with the rest of the request surface
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn raw_with_tools_sequence_fires() {
-    with_anthropic_stop_sequence_cassette(
+    with_anthropic_cassette(
         "stop_sequence_terminal_matrix/raw_with_tools_sequence_fires",
         |client| async move {
             let model = client.completion(anthropic::completion::CLAUDE_HAIKU_4_5);
@@ -192,7 +160,7 @@ async fn raw_with_tools_sequence_fires() {
                 .max_tokens(64)
                 .tool(weather_tool())
                 .stop(["charlie"]);
-            let terminal = terminal_extras(&model, request).await;
+            let terminal = terminal_record(&model, request).await;
             assert_terminal(&terminal, Some("charlie"), "stop_sequence");
         },
     )
@@ -206,7 +174,7 @@ async fn raw_with_tools_sequence_fires() {
 
 #[tokio::test]
 async fn raw_with_preamble_sequence_fires() {
-    with_anthropic_stop_sequence_cassette(
+    with_anthropic_cassette(
         "stop_sequence_terminal_matrix/raw_with_preamble_sequence_fires",
         |client| async move {
             let model = client.completion(anthropic::completion::CLAUDE_HAIKU_4_5);
@@ -214,7 +182,7 @@ async fn raw_with_preamble_sequence_fires() {
                 .preamble("You follow formatting instructions exactly.")
                 .max_tokens(64)
                 .stop(["charlie"]);
-            let terminal = terminal_extras(&model, request).await;
+            let terminal = terminal_record(&model, request).await;
             assert_terminal(&terminal, Some("charlie"), "stop_sequence");
         },
     )
@@ -225,11 +193,3 @@ async fn raw_with_preamble_sequence_fires() {
         Some("charlie"),
     );
 }
-
-// ---------------------------------------------------------------------------
-// 21–24: blocking twins — the surface that was already correct
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// 25–26: adjacent paths sharing the terminal construction
-// ---------------------------------------------------------------------------

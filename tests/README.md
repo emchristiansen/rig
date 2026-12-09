@@ -4,19 +4,31 @@ Run the smallest useful local check for changed behavior and leave comprehensive
 execution to CI; see [DEVELOPING.md](../DEVELOPING.md) for check selection,
 `cargo xtask verify` modes, review, and publication.
 
-Provider test targets have two owners:
+Each package links its integration tests into one binary, `integration`, whose
+root (`tests/integration.rs`, or `tests/integration/main.rs` when the suites
+sit beside it) declares one module per suite. A suite's tests are named after
+its module (`kernel_only::...`), so select one with
+`cargo nextest run -p <package> -E 'test(/^<suite>::/)'` or a `cargo test
+--test integration <suite>::` name filter. rig-core's `websocket_off_runtime`
+stays a binary of its own: it asserts the calling thread has no tokio runtime.
+So does `check_allocation`: it installs a counting allocator for its process.
+Tests that start a nested Cargo build are `#[ignore]`d and run only by their
+`guard-*` check (`cargo xtask verify --check guard-facade-features`).
 
-- Cassette-backed suites are targets of `rig-cassette`, beside the corpus they
-  replay: `crates/rig-cassette/tests/<provider>.rs` with its modules under
-  `crates/rig-cassette/tests/providers/<provider>/cassette/` (and `/live/`
-  for the ignored live cells those suites still carry). The shared drivers they
-  include live in `crates/rig-cassette/tests/common/`.
+Provider suites have two owners:
+
+- Cassette-backed suites are modules of `rig-cassette`'s binary, beside the
+  corpus they replay: `crates/rig-cassette/tests/providers/<provider>/` with
+  its `cassette/` cells (and `live/` for the ignored live cells those suites
+  still carry). The shared drivers they include live in
+  `crates/rig-cassette/tests/common/`.
 - Providers with no recorded corpus keep their live-only suites in the facade:
-  `tests/<provider>.rs` with `tests/providers/<provider>/`. These are ignored
-  tests that require a real service.
-- `tests/core.rs` contains provider-agnostic core behavior tests and the guards
-  that scan the source tree, which need the repository root.
-- `test-support/service-tests/integrations.rs` runs the vector-store suites from `tests/integrations/` as the unpublished `rig-service-tests` package. `tests/integrations.rs` retains the root Bedrock integrations.
+  `tests/providers/<provider>/`, a module of the facade's binary. These are
+  ignored tests that require a real service.
+- The facade's `core` suite (`tests/core/`) contains provider-agnostic core
+  behavior tests and the guards that scan the source tree, which need the
+  repository root.
+- `test-support/service-tests/integrations.rs` runs the vector-store suites from `tests/integrations/` as the unpublished `rig-service-tests` package. The `service-tests` check runs it beside the vector-store crates' own unit tests; the main `tests` run compiles no store. The facade's `integrations` suite (`tests/integration/integrations.rs`) retains the root Bedrock integrations.
 
 Cassette suites require a checkout of this repository: `rig-cassette` excludes
 its fixtures and integration tests from the published package. The unpublished
@@ -81,7 +93,7 @@ verification.
 ```bash
 cargo nextest run --locked --profile local -p rig-core --lib <test-name-filter>
 cargo test --locked -p rig-core --lib <test-name-filter>
-cargo test --locked -p rig --test <provider> <test-name-filter>
+cargo test --locked -p rig --test integration <provider>::<test-name-filter>
 cargo clippy --locked -p rig-core --all-features --tests -- -D warnings
 ```
 
@@ -90,7 +102,7 @@ patterns, not a mandatory check for every edit. Use the owning package and
 relevant features for other changes. Broader facade test commands:
 
 ```bash
-cargo test -p rig --test core          # provider-agnostic core tests
+cargo test -p rig --test integration core::  # provider-agnostic core tests
 cargo test -p rig                      # all default non-ignored root-crate tests
 cargo test -p rig --all-features       # same, with all root crate features
 ```
@@ -106,7 +118,7 @@ existing assertion style.
 
 ### Core feature isolation
 
-The core crate's dev-dependency on itself enables `test-utils`, `websocket`,
+The core crate's dev-dependency on itself enables `test-utils`, `reqwest`
 and its default features. Consequently, a core unit-test run with
 `--no-default-features` does not prove those features are absent. For an actual
 feature-disabled library check, select core alone without test targets:
@@ -130,7 +142,7 @@ Replay one migrated provider suite (`anthropic`, `bedrock`, `chatgpt`, `cohere`,
 with:
 
 ```bash
-cargo test -p rig-cassette --all-features --test <provider> <provider>::cassette -- --nocapture --test-threads=1
+cargo test -p rig-cassette --all-features --test integration <provider>::cassette -- --nocapture --test-threads=1
 ```
 
 Record mode requires the relevant provider credentials in the environment and
@@ -138,7 +150,7 @@ overwrites existing cassette files:
 
 ```bash
 RIG_PROVIDER_TEST_MODE=record \
-cargo test -p rig-cassette --all-features --test <provider> <provider>::cassette -- --nocapture --test-threads=1
+cargo test -p rig-cassette --all-features --test integration <provider>::cassette -- --nocapture --test-threads=1
 ```
 
 Prefer re-recording by fixture, from the repository root:
@@ -162,8 +174,8 @@ The other commands:
   credentials, account ids, emails and home paths. It matches case-sensitively
   on whole tokens, and searches for every exported `*_API_KEY`, `*_TOKEN` and
   `*_SECRET` value literally.
-- `cassette goldens [--test TARGET]...` regenerates effect goldens from
-  replay: each selected target runs with `RIG_REGENERATE_GOLDEN=1`, so each
+- `cassette goldens [--test SUITE]...` regenerates effect goldens from
+  replay: each selected suite (every one by default) runs with `RIG_REGENERATE_GOLDEN=1`, so each
   golden holds what its producer logs over its replayed cassette.
 - `cassette cleanup [ledger.jsonl]` runs the cleanup pass on its own.
 
@@ -178,6 +190,83 @@ The recorder refuses to write a fixture, and panics, in two cases:
 - An OpenAI or xAI Responses request stored a response the same session never
   deleted. Send `store: false` unless the cell is a chain that deletes its
   own state.
+
+#### Link cells
+
+A cell that holds a two-way session (a WebSocket) records the connection as a
+link: the dial is the interaction, and its reply holds the tape of every
+message both ways (`crates/rig-cassette/README.md`, "Links"). Its wrapper
+takes the provider's `LinkRules`, hands the body the cassette's links, and
+runs the body inside `links.drive(..)`, as `with_openai_links_cassette` does.
+The body opens its sessions on the links, which are their websocket backend
+and their clock, keeps every session and wait in its one future, and makes no HTTP call.
+Record one like any fixture:
+
+```bash
+cargo xtask cassette record openai/responses_websocket/two_turns_and_an_orderly_close.yaml
+```
+
+A recording that changed or names a fixture holding a link is accepted only
+after its test replayed once with every `*_API_KEY` removed, whether or not
+the fixture's bytes changed. The engine writes a link fixture for that runner
+only: `RIG_PROVIDER_TEST_MODE=record` by hand refuses it. The recorder
+refuses a message its rules do not keep, so a provider's new event kind costs
+a refused recording and a new line in the rules. A failed or refused pass
+that dialled a link keeps no exchange under the attempt root, only each
+entry's number, direction and kind and which of the engine's checks refused
+one. The record command keeps the test's own output in its log, so a link
+cell's assertions name the step that failed and print no error text, id or
+answer. A wrapper is listed in `PROVIDER_CASSETTE_SUITES`, or its fixture is
+an orphan, and its name contains `cassette`, or `cargo xtask cassette record`
+does not find the fixture's test.
+
+A voice cell is a link cell whose messages hold audio. Its rules list each
+audio field as `Kind::Media` in a `Layout::Fields`, so the tape holds the
+field's length and whether it is silence, and no audio; a long
+base64 string no layout declared refuses the recording. Its microphone is a
+clip from `crates/rig-cassette/fixtures/clips`, made from text by the recipe
+in that folder's `README.md` and listed in `clips.toml`; never record a
+person. `voice::two_turns_a_cut_and_a_tool` (`tests/common/voice.rs`) is the
+shared scenario: one driver for any `rig::live::Voice` machine. Record one
+as any link cell, with the provider's key in the environment:
+
+```bash
+cargo xtask cassette record openai/realtime_websocket/two_voice_turns_a_cut_and_a_tool_call.yaml
+```
+
+Then review the fixture as "Cassette Safety" asks. The microphone is paced by the link clock while events arrive on their
+own, so a send the session makes because of an event can fall on the other
+side of a microphone frame on replay than it did while recording. Such a
+fixture fails its replay every time, and is recorded again: with
+`LinkFault::Mismatch` or `LinkFault::Unexpected` where the send met another entry, with
+`LinkFault::Early` where it met its own entry before the event that entry needs was
+read, and with the driver's deadline or `LinkFault::Stalled` where an event waits
+for a send the session never makes. The same failures on a fixture that
+replayed before mean the session changed, not the tape: each wrapper's cell
+has a test that makes a session wrong on purpose and expects them.
+
+A cell on a peer connection records three links in one cassette: the data
+channel and each track, dialled with `peer::dial` (`tests/common/peer.rs`).
+The channel's dial is the request line of the offer exchange; a track's is a
+`GET` of that path with `track=up` or `track=down`. While recording,
+`peer::Peers` makes the real connection and runs the exchange outside the
+cassette, so the offer, the answer and their ICE and DTLS credentials never
+reach the recorder: only the id the answer came with does, as a reply
+header. A fixture that holds an ICE credential, a certificate fingerprint,
+a media key or an address of a session description is refused. A track's frames cross as runs of up to
+five, their audio a media field, and a run read from a track is all silence
+or holds none, so that a machine which tells replies apart by silence hears
+in replay what it heard live. Replay makes no connection.
+`voice::two_turns_a_cut_and_a_tool_on_a_call` is the scenario, and takes a
+session on a socket attached to the call. A replay does not reproduce when a
+frame arrived or which were lost: a cell asserts that audio was placed only
+in a reply that had begun and not ended, and none after its cut. The rules
+of the channel and of an attached socket declare the wire's causes and
+needs, pinned per tape; nothing orders two tapes but the clock.
+
+```bash
+cargo xtask cassette record openai/realtime_webrtc/two_voice_turns_a_cut_and_a_tool_call.yaml
+```
 
 Fixtures older than the stored-state rule are listed in
 `crates/rig-cassette/tests/common/stored_state_grandfathered.txt`. When you
@@ -324,7 +413,7 @@ opts out with `CassetteSpec::exact_matched()`.
 
 ```bash
 cargo xtask cassette snapshots                  # rewrite every snapshot from replay
-cargo xtask cassette snapshots --test openai    # rewrite only what one target replays
+cargo xtask cassette snapshots --test openai    # rewrite only what one suite replays
 cargo xtask cassette snapshots --check          # replay and fail on any difference
 ```
 
@@ -381,13 +470,13 @@ proxy. Both keep a binary reply byte for byte and a multipart request body part
 by part. A cassette recorded before that has no multipart request body; it still
 matches a multipart request, and its request snapshot pins the parts Rig sends.
 
-Run one cassette test by passing a test-name substring after the test target;
+Run one cassette test by passing a test-name substring after the test binary;
 the filter is a substring match, so use the full module path only when the
 shorter name is ambiguous:
 
 ```bash
-cargo test -p rig-cassette --all-features --test gemini \
-  streaming_tools_smoke \
+cargo test -p rig-cassette --all-features --test integration \
+  cohere::streaming_tools \
   -- --nocapture --test-threads=1
 ```
 
@@ -413,7 +502,12 @@ re-recorded. Still review every cassette diff for:
 - no API keys, bearer tokens, cookies, or provider account identifiers;
 - expected request paths, methods, and bodies;
 - expected provider responses for the scenario;
-- no unrelated cassette churn.
+- no unrelated cassette churn;
+- in a link fixture, no credential in the dial: its headers, its query and
+  any subprotocol;
+- in a link fixture, the events are the scenario's, and each direction ends
+  with a close;
+- a link fixture's size, which the safety test caps at 262,144 bytes.
 
 ### History survival and portability
 
@@ -530,7 +624,7 @@ Record one scenario at a time:
 
 ```bash
 RIG_PROVIDER_TEST_MODE=record \
-cargo test -p rig-cassette --all-features --test openai openai::cassette::prompt_caching \
+cargo test -p rig-cassette --all-features --test integration openai::cassette::prompt_caching \
   -- --exact --nocapture --test-threads=1
 ```
 
@@ -560,8 +654,8 @@ with caching off as the baseline.
   the smallest per-call share from the first read on, cache accuracy (reads over cacheable
   tokens, where a call's cacheable tokens are its conversation's previous prompt), where the
   reads fell short of that, writes over prompt tokens, input dollars with and without caching
-  through `rig_core::completion::CacheCost` at the provider's rates, and the same for the first
-  30 turns alone, to set beside the baseline.
+  through `rig_test_support::cache_cost::CacheCost` at the provider's rates, and the same for
+  the first 30 turns alone, to set beside the baseline.
 - The checks `check` runs on every run: rig's `Usage` matches the wire on every call (input,
   cached reads, cache writes, output and total); the input saving, counting every write, read
   and stored token-hour, is at least the run's floor; from each conversation's first read on,
@@ -592,7 +686,7 @@ cargo xtask cassette record --cap 3 <provider>/long_run_caching/<fixture>.yaml .
 A 100-turn run takes six to eleven minutes to record. Replay prints the figures:
 
 ```bash
-cargo test -p rig-cassette --all-features --test anthropic long_run_caching -- --nocapture --test-threads=1
+cargo test -p rig-cassette --all-features --test integration long_run_caching -- --nocapture --test-threads=1
 ```
 
 #### Workloads beyond the support chat (`cache_longrun::workloads`)
@@ -640,7 +734,8 @@ its cache semantics under us. Each cell prints a `LIVE-CACHE-ECONOMICS` row, so 
 table can be regenerated rather than trusted as a transcription:
 
 ```bash
-cargo test -p rig-cassette --all-features --test openai live_cache_economics \
+cargo test -p rig-cassette --all-features --test integration \
+  openai::cassette::prompt_caching::live_cache_economics \
   -- --exact --ignored --nocapture --test-threads=1
 ```
 
@@ -713,10 +808,10 @@ Live provider tests use real provider APIs, local model servers, or account cred
 ignored by default unless a test file says otherwise.
 
 ```bash
-# all ignored tests for one provider target
-cargo test -p rig-cassette --all-features --test openrouter -- --ignored --nocapture --test-threads=1
+# all ignored tests for one provider suite
+cargo test -p rig-cassette --all-features --test integration openrouter:: -- --ignored --nocapture --test-threads=1
 # one ignored provider test
-cargo test -p rig-cassette --all-features --test openai \
+cargo test -p rig-cassette --all-features --test integration \
   responses_document_file_id_roundtrip_live \
   -- --ignored --nocapture --test-threads=1
 ```
@@ -739,7 +834,7 @@ through Rig's agent driver.
 ```bash
 export RIG_CANDLE_TEST_MODEL_DIR="$PWD/crates/rig-candle/test-models/qwen3-4b-q4-k-m"
 ./crates/rig-candle/tests/download_qwen3.sh
-cargo test --release -p rig-candle --test live_conformance \
+cargo test --release -p rig-candle --test integration live_conformance \
   -- --ignored --nocapture --test-threads=1
 ```
 
@@ -768,10 +863,11 @@ must not weaken the universal assertions or silently mark the scenario passed.
 ## Integration Tests
 
 External-service integration tests are collected under the `integrations` target and are gated by
-feature flags. Some start Docker containers through `testcontainers`, so Docker must be running;
-others are ignored because they need external credentials or pre-provisioned services. Check each
-integration module for required environment variables (Vectorize requires `VECTORIZE_INDEX_NAME`;
-Bedrock needs AWS credentials plus access to the configured Bedrock models).
+feature flags. Some start Docker containers through `testcontainers`, so Docker must be running:
+without it they fail. Others are ignored because they need external credentials or
+pre-provisioned services. Check each integration module for required environment variables
+(Vectorize requires `VECTORIZE_INDEX_NAME`; Bedrock needs AWS credentials plus access to the
+configured Bedrock models).
 
 ```bash
 # all enabled non-ignored integration tests
@@ -780,20 +876,19 @@ cargo test -p rig-service-tests --all-features --test integrations
 cargo test -p rig-service-tests --features qdrant --test integrations qdrant -- --nocapture
 cargo test -p rig-service-tests --features mongodb --test integrations mongodb -- --nocapture
 cargo test -p rig-service-tests --features sqlite --test integrations sqlite -- --nocapture
+cargo test -p rig-service-tests --features vectorize --test integrations vectorize -- --nocapture --test-threads=1
 # ignored groups
-cargo test -p rig --features bedrock --test integrations bedrock -- --ignored --nocapture --test-threads=1
-cargo test -p rig-service-tests --features vectorize --test integrations vectorize -- --ignored --nocapture --test-threads=1
+cargo test -p rig --features bedrock --test integration integrations::bedrock -- --ignored --nocapture --test-threads=1
 ```
 
 ## Shared test implementation
 
 `test-support/rig-test-support` compiles neutral tools, cassette paths, cache and
-stream assertions and golden comparison once. Provider binaries import these
-modules; their cassette-safety tests remain registered in each binary. The
-generic corpus matrix drivers live under
-`crates/rig-cassette/tests/common/corpus_matrix`: a cell edit then rebuilds its
-provider binaries without invalidating unrelated providers. Their long-loop
-regression tests stay with those modules. Other shared helper regressions run
+stream assertions and golden comparison once. The cassette binary imports these
+modules once at its root, beside the cassette-safety tests, which scan every
+provider's fixtures. The generic corpus matrix drivers live under
+`crates/rig-cassette/tests/common/corpus_matrix`, also declared once. Their
+long-loop regression tests stay with those modules. Other shared helper regressions run
 in the support crate; its `corpus_` regressions also retain the standalone
 effect-corpus dependency configuration.
 
@@ -812,7 +907,7 @@ alone does not establish that a configuration registers or executes a test.
 
 The agent loop, tool lifecycle, turn endings, resume, memory and the effect
 bus behave the same on every provider. Their scenarios run
-once, in the `runtime` target of `rig-cassette`
+once, in the `runtime` suite of `rig-cassette`
 (`crates/rig-cassette/tests/runtime.rs` and `runtime/`), over replies from
 the reply bank instead of a provider's cassette. A bank transport serves the
 replies in order and ignores what was sent, so each reply still passes
@@ -848,10 +943,10 @@ the cassette and rewrite the bank.
 ```bash
 cargo xtask cassette bank           # rewrite the bank after a cassette changed
 cargo xtask cassette bank --check   # CI's `verify --check bank`
-cargo nextest run --locked --profile local -p rig-cassette --test runtime
+cargo nextest run --locked --profile local -p rig-cassette -E 'test(/^runtime::/)'
 ```
 
-The runtime target holds the corpus matrix's cells on rig-agent (`cells`),
+The runtime suite holds the corpus matrix's cells on rig-agent (`cells`),
 its focused families (`families`, `faults`), the turn-termination cells
 (`termination`, run over every bank reply that decodes to the cell's
 ending), the agent tool sessions (`sessions`), the lifecycle matrix

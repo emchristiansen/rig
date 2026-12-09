@@ -31,7 +31,7 @@ use super::completion::PROVIDER_NAME;
 
 /// `deep-research-preview-04-2026`, the Deep Research agent, built for
 /// speed. Name it with
-/// [`InteractionsOptions::agent`](super::extension::InteractionsOptions::agent).
+/// [`AGENT`](super::extension::AGENT).
 pub const DEEP_RESEARCH_PREVIEW_04_2026: &str = "deep-research-preview-04-2026";
 /// `deep-research-max-preview-04-2026`, Deep Research Max, built for
 /// thoroughness.
@@ -151,7 +151,7 @@ impl crate::wire::Wire for Interactions {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = streaming::InteractionsEvent;
-    type Decoder<'id> = streaming::InteractionsDecoder;
+    type Decoder = streaming::InteractionsDecoder;
     type Reassembler = streaming::document::Interaction;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -189,18 +189,12 @@ impl crate::wire::Wire for Interactions {
             "Gemini interactions completion request",
             &body,
         );
-        let request = http::Request::post(self.provider.interactions_uri(path))
-            .header("Content-Type", "application/json")
-            .header(
-                crate::providers::gemini::GeminiConfig::INTERACTIONS_KEY_HEADER,
-                self.provider.api_key.expose(),
-            )
-            .body(body.into_body())?;
+        let request = self.provider.post_json(path, body.into_body())?;
         // Gemini supplies no transport request-id response header.
         Ok(crate::wire::Encoded::new(request, framing))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         streaming::InteractionsDecoder::default()
     }
 }
@@ -348,7 +342,7 @@ impl crate::wire::Wire for InteractionResume {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = streaming::InteractionsEvent;
-    type Decoder<'id> = streaming::InteractionsDecoder;
+    type Decoder = streaming::InteractionsDecoder;
     type Reassembler = streaming::document::Interaction;
 
     /// The interaction names its own model; this wire addresses no model id.
@@ -396,6 +390,12 @@ impl crate::wire::Wire for InteractionResume {
             ));
         }
         let id = &self.interaction_id;
+        if !super::cached_content::is_resource_id(id) {
+            return Err(EncodeError::request(format!(
+                "`{id}` is not an interaction id: expected letters, digits, `-` and `_`, since \
+                 the id is spliced into the request path"
+            )));
+        }
         let (path, framing) = match mode {
             Mode::Unary => (
                 format!("/v1beta/interactions/{id}"),
@@ -411,16 +411,14 @@ impl crate::wire::Wire for InteractionResume {
                 (path, crate::wire::Framing::Sse)
             }
         };
-        let request = http::Request::get(self.provider.interactions_uri(&path))
-            .header(
-                crate::providers::gemini::GeminiConfig::INTERACTIONS_KEY_HEADER,
-                self.provider.api_key.expose(),
-            )
+        let request = self
+            .provider
+            .request(http::Method::GET, &path)
             .body(crate::wire::Body::empty())?;
         Ok(crate::wire::Encoded::new(request, framing))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         streaming::InteractionsDecoder::resuming(self.interaction_id.as_str())
     }
 }
