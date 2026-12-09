@@ -43,7 +43,21 @@ places where the fork's side must be re-applied.
 | `crates/rig-core/src/completion/history.rs`, `crates/rig-core/src/operation/completion.rs`, `crates/rig-core/src/completion/request.rs` | `Completion::prepare_with_sent_ids` returns the prepared request with a `history::SentIds`: for each tool call of the history as the caller gave it, by (message, block), the call id the encoded request spells for it (`Sent::Under`) or that it is not sent as a call (`Sent::Not`); results are found in the body under their call's stated id. `adapt_stated` records the id `Renamed::claim` gave each call as `assistant` shapes it (`Landed`), and a call is stated as sent when the final adapted history holds a call under that id, spelled by `WireIds`; nothing is written into any block, and `reshaped` runs as upstream runs it. `Memo` keeps the ids of its prefix; `insert_after_leading_system` returns where the documents went (`Inserted`). `Operation::prepare` is the same path without the statement. Nothing sent changes. Tested by `crates/rig-core/src/completion/history/tests/sent_ids.rs`, a file the fork adds, declared in `history/tests.rs`. | A consumer that checks its own requests needs the ids stated, not inferred: the renamer is private, and reconstructing its result from the body admitted wrong bodies. |
 | `crates/rig-core/src/providers/openai/responses_api/wire.rs` | `Responses` answers `replays_when_last` with `true` for a reasoning item on the Codex contract (`ResponsesContract::Codex`, the ChatGPT backend) only. | The fork's consumer, Muninn's Conta, serves turns that hold only reasoning and must replay them (its spec: "Reasoning continuity is preserved"); the fork's earlier line sent such items. That the ChatGPT backend accepts them, and that its own client keeps them in the history it sends, is not tested here. Tested by `addons/rig-codex/src/responses_api/trailing_reasoning_tests.rs`. |
 
-Files the fork adds outside this directory: `.envrc` (`use flake`), `crates/rig-core/src/completion/history/tests/sent_ids.rs` (the tests of the stated call ids above), and `.github/workflows/addons.yaml`, which runs the add-on crates' format check, lints and tests, and `addons/test_release_docs_guard.py`, on pull requests. A directory directly under `addons/` must be a crate: the workspace takes every one as a member. Upstream's own workflows compile the add-ons as workspace members but do not run their tests: its test jobs name `crates/` packages, and its all-features lane runs outside upstream's repository only when dispatched by hand.
+The remaining source differences below are relative to upstream `7d0430c9`.
+Paths in this list are relative to `crates/rig-core/src/` unless stated otherwise.
+
+- `completion/mod.rs`, `completion/response_error.rs`, `completion/request.rs` and their tests expose and serialize the provider code beside the message on a failed turn.
+- `operation/completion.rs` and its tests retain that failure through folding and exercise the sent-ID mapping.
+- `providers/{anthropic,cohere}/streaming.rs`, the Cohere streaming tests, and `providers/gemini/interactions_api/streaming.rs` construct the typed turn failure.
+- `providers/openai/responses_api/{mod,error_code,failure,streaming,wire}.rs` and their tests retain machine codes, typed incomplete reasons and provider failure details from Responses events.
+- `provider_response.rs` selects the provider error object and exposes its code.
+- `providers/chatgpt/{mod,usage_limit}.rs` and the usage-limit tests read reset times, windows and plan information from that object and response headers.
+- `error/retry.rs` and its tests retain retry delays carried in the structured headers of a Codex error event.
+- `providers/chatgpt/extension.rs`, `providers/openai/extension/mod.rs`, the extension Responses tests and the Responses wire provider-options tests retain typed cache TTL and comparison-response ID options.
+- The repository-root plugin files `plugins/rig-basics/src/redact.rs` and `plugins/rig-basics/src/redact/tests.rs` adapt the existing Rig Basics operation to the typed completion failure.
+
+The fork also supplies `.envrc` and `.github/workflows/addons.yaml` for its development shell and add-on checks.
+The historical workflow change `e05e8059` was dropped because upstream already supports manual dispatch of the all-features lane.
 
 Upstream's `rust-toolchain.toml` is deliberately unchanged. Upstream's CI
 reads it, so upstream's own format and lint checks run on the toolchain

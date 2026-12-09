@@ -554,3 +554,53 @@ mod compression {
         );
     }
 }
+
+#[derive(Clone)]
+enum UnaryRefusal {
+    Unreadable,
+    ManyChunks,
+}
+
+impl HttpClientExt for UnaryRefusal {
+    fn send(
+        &self,
+        _: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static {
+        let chunks: BoxedStream = match self {
+            Self::Unreadable => Box::pin(futures::stream::iter([Err(Error::StreamEnded)])),
+            Self::ManyChunks => Box::pin(futures::stream::iter(
+                (0..4097).map(|_| Ok(Bytes::from_static(b"x"))),
+            )),
+        };
+        async move {
+            Ok(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(chunks)?)
+        }
+    }
+}
+
+async fn unary_refusal(reply: UnaryRefusal) -> rig_core::error::ProviderError {
+    let wire = chatgpt();
+    Model::new(wire.clone(), CodexHttpClient::new(reply, wire))
+        .call(prompt())
+        .await
+        .expect_err("the 503 refuses the call")
+}
+
+#[tokio::test]
+async fn unary_refusal_propagates_first_body_read_error() {
+    let error = unary_refusal(UnaryRefusal::Unreadable).await;
+    assert!(
+        matches!(error, rig_core::error::ProviderError::Http(ref cause) if matches!(cause.as_ref(), Error::StreamEnded)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn unary_refusal_keeps_every_successfully_read_chunk() {
+    let error = unary_refusal(UnaryRefusal::ManyChunks).await;
+    let reply = error.provider_response().expect("a provider response");
+    assert_eq!(reply.status, Some(StatusCode::SERVICE_UNAVAILABLE));
+    assert_eq!(reply.body, "x".repeat(4097));
+}

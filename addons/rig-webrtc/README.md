@@ -10,13 +10,16 @@ It uses [webrtc-rs](https://crates.io/crates/webrtc) `=0.20.3`, the version the 
 
 A call needs HTTPS to create it and a secure websocket for its control socket. The WebRTC stack enables rustls's ring provider, and `rig-reqwest`'s default `rustls` feature enables aws-lc-rs, so the binary links both. rustls then cannot pick one, and the first secure websocket connection panics. The binary, not a library, owns that process-wide choice: install one provider before the first connection.
 
+The fork does not publish this add-on.
+Pin each Rig dependency to the same fork revision.
+
 ```toml
 [dependencies]
-rig-core = "0.46"
-rig-live = { version = "0.46", features = ["websocket"] }
-rig-reqwest = "0.46"
-rig-tungstenite = "0.46"
-rig-live-webrtc = "0.46"
+rig-core = { git = "https://github.com/emchristiansen/rig", rev = "25535c8af0193755959bbd8060046d1c6885d07d" }
+rig-live = { git = "https://github.com/emchristiansen/rig", rev = "25535c8af0193755959bbd8060046d1c6885d07d", features = ["websocket"] }
+rig-reqwest = { git = "https://github.com/emchristiansen/rig", rev = "25535c8af0193755959bbd8060046d1c6885d07d" }
+rig-tungstenite = { git = "https://github.com/emchristiansen/rig", rev = "25535c8af0193755959bbd8060046d1c6885d07d" }
+rig-webrtc = { package = "rig-live-webrtc", git = "https://github.com/emchristiansen/rig", rev = "25535c8af0193755959bbd8060046d1c6885d07d" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -38,7 +41,7 @@ use rig_core::providers::chatgpt;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_live::chatgpt as realtime;
 use rig_live::support::{CallerIdentity, CodexIdentity};
-use rig_live_webrtc::{LivePeer, OpusPacket, PeerEvent};
+use rig_webrtc::{LivePeer, OpusPacket, PeerEvent};
 
 async fn call(
     identity: CallerIdentity,

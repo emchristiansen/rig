@@ -110,11 +110,9 @@ impl UsageLimit {
             return None;
         }
         let doc: Option<Value> = serde_json::from_str(&reply.body).ok();
-        let error = doc.as_ref().and_then(|doc| {
-            ["/error", "/response/error"]
-                .iter()
-                .find_map(|pointer| doc.pointer(pointer).filter(|error| error.is_object()))
-        });
+        let error = doc
+            .as_ref()
+            .and_then(ProviderResponseError::delivered_error);
         let field = |name: &str| error.and_then(|error| error.get(name));
         let count = |name: &str| field(name).and_then(count);
         let header = |name: &str| {
@@ -128,7 +126,7 @@ impl UsageLimit {
         };
         Some(Self {
             resets_in: count("resets_in_seconds").map(Duration::from_secs),
-            resets_at: count("resets_at").map(unix),
+            resets_at: count("resets_at").and_then(unix),
             limit_window: count("limit_window_minutes").map(minutes),
             plan_type: field("plan_type")
                 .and_then(Value::as_str)
@@ -165,7 +163,7 @@ impl UsageWindow {
             used_percent: value("used-percent").and_then(|value| value.parse::<f64>().ok()),
             window: number("window-minutes").map(minutes),
             reset_after: number("reset-after-seconds").map(Duration::from_secs),
-            reset_at: number("reset-at").map(unix),
+            reset_at: number("reset-at").and_then(unix),
         };
         (window != Self::default()).then_some(window)
     }
@@ -180,8 +178,8 @@ fn count(value: &Value) -> Option<u64> {
     }
 }
 
-fn unix(seconds: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(seconds)
+fn unix(seconds: u64) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
 }
 
 fn minutes(minutes: u64) -> Duration {

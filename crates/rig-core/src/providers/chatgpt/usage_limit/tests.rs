@@ -135,3 +135,42 @@ fn other_shapes_and_other_failures() {
     let busy = ProviderResponseError::from_body(r#"{"error":{"code":"server_is_overloaded"}}"#);
     assert_eq!(UsageLimit::of(&busy), None);
 }
+
+#[test]
+fn unrepresentable_absolute_times_fall_back_to_relative_times() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-codex-primary-reset-at", u64::MAX.into());
+    headers.insert("x-codex-primary-reset-after-seconds", 7.into());
+    for (relative, wait) in [("", 7), (r#","resets_in_seconds":12"#, 12)] {
+        let body = format!(
+            r#"{{"error":{{"code":"usage_limit_reached","resets_at":{}{relative}}}}}"#,
+            u64::MAX
+        );
+        let reply = ProviderResponseError::from_body(body).with_headers(Some(headers.clone()));
+        let limit = UsageLimit::of(&reply).expect("usage limit");
+        assert_eq!(limit.resets_at, None);
+        assert_eq!(
+            limit.primary.as_ref().expect("primary window").reset_at,
+            None
+        );
+        assert_eq!(
+            limit.reset_wait(UNIX_EPOCH),
+            Some(Duration::from_secs(wait))
+        );
+    }
+}
+
+#[test]
+fn reset_fields_follow_the_error_that_supplied_the_code() {
+    for body in [
+        r#"{"type":"error","code":"usage_limit_reached","resets_in_seconds":60}"#,
+        r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":60}}"#,
+        r#"{"error":{"resets_in_seconds":5},"response":{"error":{"code":"usage_limit_reached","resets_in_seconds":60}}}"#,
+    ] {
+        let reply = ProviderResponseError::from_body(body);
+        assert_eq!(
+            UsageLimit::of(&reply).expect("usage limit").resets_in,
+            Some(Duration::from_secs(60))
+        );
+    }
+}

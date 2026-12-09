@@ -114,7 +114,7 @@ impl<H: HttpClientExt> HttpClientExt for CodexHttpClient<H> {
         &self,
         req: Request<RequestBody>,
     ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static {
-        let from_driver = req.extensions().get::<Mode>().is_some();
+        let mode = req.extensions().get::<Mode>().copied();
         let (mut parts, body) = req.into_parts();
         let prepared = match body {
             RequestBody::Bytes(bytes) => self
@@ -128,8 +128,17 @@ impl<H: HttpClientExt> HttpClientExt for CodexHttpClient<H> {
         let sending = prepared.map(|request| self.inner.send(request));
         async move {
             let response = sending?.await?;
-            if !from_driver || response.status().is_success() {
+            if mode.is_none() || response.status().is_success() {
                 return Ok(response);
+            }
+            if mode == Some(Mode::Unary) {
+                let (parts, body) = response.into_parts();
+                let bytes = rig_http::http_client::read_all(body).await?;
+                return Err(rig_http::http_client::Error::non_success_with_details(
+                    parts.status,
+                    parts.headers,
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ));
             }
             Err(rejected_reply(response).await)
         }

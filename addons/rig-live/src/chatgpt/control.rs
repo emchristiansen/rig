@@ -193,8 +193,8 @@ impl ControlSocket {
         Ok(())
     }
 
-    /// End the session: send `session.close`, then complete the websocket
-    /// close handshake.
+    /// Flush `session.close` and then a WebSocket close frame to the local transport.
+    /// Completion does not wait for the peer to acknowledge either frame.
     ///
     /// The transport close is attempted even when sending `session.close`
     /// fails, and the first error is returned. Each step counts as done only

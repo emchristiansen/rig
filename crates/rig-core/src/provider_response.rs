@@ -203,6 +203,10 @@ impl ProviderResponseError {
         delivered(&doc).and_then(f)
     }
 
+    pub(crate) fn delivered_error(doc: &serde_json::Value) -> Option<&serde_json::Value> {
+        delivered(doc)?.error
+    }
+
     /// Attach the transport request id the failed response reported.
     pub fn with_provider_request_id(mut self, request_id: Option<String>) -> Self {
         self.provider_request_id = request_id.filter(|id| !id.is_empty());
