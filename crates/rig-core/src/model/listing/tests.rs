@@ -90,6 +90,7 @@ fn test_model_serde() {
         owned_by: Some("openai".to_string()),
         context_length: Some(8192),
         max_output_tokens: Some(4096),
+        supports_tool_calls: None,
     };
 
     let json = serde_json::to_string(&model).unwrap();
@@ -99,19 +100,31 @@ fn test_model_serde() {
     let deserialized: ModelInfo = serde_json::from_str(&json).unwrap();
     assert_eq!(deserialized.id, "gpt-4");
     assert_eq!(deserialized.name, Some("GPT-4".to_string()));
+
+    assert!(!json.contains("supports_tool_calls"));
+    let old: ModelInfo = serde_json::from_str(r#"{"id":"gpt-4"}"#).unwrap();
+    assert_eq!(old.supports_tool_calls, None);
 }
 
 #[test]
 fn test_model_list_serde() {
-    let list = ModelList {
-        data: vec![ModelInfo::from_id("gpt-4")],
-    };
+    let list = ModelList::new(vec![ModelInfo::from_id("gpt-4")]);
 
     let json = serde_json::to_string(&list).unwrap();
     assert!(json.contains("gpt-4"));
+    assert!(!json.contains("next"));
 
     let deserialized: ModelList = serde_json::from_str(&json).unwrap();
     assert_eq!(deserialized.len(), 1);
+    assert_eq!(deserialized.next, None);
+
+    let paged = ModelList {
+        data: vec![ModelInfo::from_id("gpt-4")],
+        next: Some("p2".to_string()),
+    };
+    let paged_json = serde_json::to_string(&paged).unwrap();
+    let round_trip: ModelList = serde_json::from_str(&paged_json).unwrap();
+    assert_eq!(round_trip.next.as_deref(), Some("p2"));
 }
 
 #[test]

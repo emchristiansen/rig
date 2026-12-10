@@ -1,5 +1,4 @@
 mod agent_run_support;
-mod hook_stress_support;
 mod support;
 mod tools_support;
 
@@ -35,6 +34,7 @@ mod cassette {
     mod interactions_api;
     mod interactions_raw_capture_matrix;
     mod live_facts;
+    mod live_websocket;
     mod media_generation;
     mod models;
     mod multi_turn_streaming;

@@ -124,15 +124,21 @@ pub type MainTranscript<'w, 's> = Single<'w, 's, &'static mut TranscriptView, Wi
 #[component(on_add = bind_pane_keys)]
 pub struct PaneKeys;
 
+/// Draws every transcript pane into its canvas, in
+/// [`TuiSystems::Draw`](crate::TuiSystems::Draw).
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DrawPanes;
+
 /// A pane's rows and scroll, laid out in `Layout` and drawn in `Draw`.
 #[derive(Component, Default)]
 pub(crate) struct PaneState {
     /// Its messages' rows, kept between frames.
     pub(crate) transcript: Transcript,
-    pub(crate) revision: u64,
-    pub(crate) width: u16,
-    pub(crate) theme: Option<Theme>,
-    pub(crate) source: Option<Entity>,
+    /// Layout invalidation key: `(revision, width, theme, source)`.
+    pub(crate) key: (u64, u16, Option<Theme>, Option<Entity>),
+    /// Whether its conversation changed since its rows were last brought
+    /// up to date, also while it had no room to be laid out in.
+    pub(crate) conversation_dirty: bool,
     /// The outputs of its items outside any message.
     pub(crate) rendered: std::collections::HashMap<RenderKey, RenderRequest>,
     /// Where it is scrolled.
@@ -142,18 +148,19 @@ pub(crate) struct PaneState {
     pub(crate) parts: Vec<Part>,
     /// The rows to draw this frame, and what is below them.
     pub(crate) rows: Vec<Line<'static>>,
+    /// The rows of the whole transcript on screen this frame.
+    pub(crate) on_screen: std::ops::Range<usize>,
     pub(crate) below: Below,
     /// Where its rows go, inside its border.
     pub(crate) area: Rect,
 }
 
 impl PaneState {
-    /// Rows a page key moves: the text rows of the pane scrolled up but
-    /// one, so a line of text stays on screen, also on the first PageUp
-    /// from the bottom; at least one.
+    /// Rows a page key moves: half the text rows of the pane scrolled up,
+    /// at least one.
     pub(crate) fn page(&self) -> usize {
         let rows = Below::More.text_rows(usize::from(self.area.height));
-        rows.saturating_sub(1).max(1)
+        (rows / 2).max(1)
     }
 }
 
@@ -229,6 +236,31 @@ pub(crate) fn lay_out_panes(
         .unwrap_or_default()
         .0;
     let shown_agent = world.get_resource::<ShownAgent>().and_then(|shown| shown.0);
+    let agent_of = |pane: &TranscriptPane| match &pane.source {
+        TranscriptSource::Shown => shown_agent,
+        TranscriptSource::Agent(agent) => Some(*agent),
+        TranscriptSource::Value(_) => None,
+    };
+    // This run is the only one to see these changes, so every pane notes
+    // them before any is passed over, for want of room or of a theme: those
+    // of the agent it shows, and of the one its rows are kept from, which
+    // may be shown again before it has room.
+    for &entity in &entities {
+        let agent = world.get::<TranscriptPane>(entity).and_then(agent_of);
+        let replaced = changed_panes.contains(&entity);
+        let Some(mut stored) = world.get_mut::<PaneState>(entity) else {
+            continue;
+        };
+        let mut agents = agent.into_iter().chain(stored.key.3);
+        if replaced || agents.any(|agent| changed_agents.contains(&agent)) {
+            let stored = stored.bypass_change_detection();
+            stored.conversation_dirty = true;
+            if replaced {
+                stored.transcript.clear();
+                stored.rendered.clear();
+            }
+        }
+    }
     let Some(theme) = world.get_resource::<Theme>().copied() else {
         return;
     };
@@ -236,6 +268,7 @@ pub(crate) fn lay_out_panes(
         let Some(pane) = world.get::<TranscriptPane>(entity).cloned() else {
             continue;
         };
+        let agent = agent_of(&pane);
         let Some(canvas) = world.get::<PanelCanvas>(entity) else {
             continue;
         };
@@ -250,29 +283,17 @@ pub(crate) fn lay_out_panes(
             continue;
         };
         let mut state = std::mem::take(stored.bypass_change_detection());
-        let agent = match &pane.source {
-            TranscriptSource::Shown => shown_agent,
-            TranscriptSource::Agent(agent) => Some(*agent),
-            TranscriptSource::Value(_) => None,
-        };
-        if state.revision != revision
-            || state.width != area.width
-            || state.theme != Some(theme)
-            || state.source != agent
-            || changed_panes.contains(&entity)
-        {
+        let key = (revision, area.width, Some(theme), agent);
+        if state.key != key {
             state.transcript.clear();
-            state.revision = revision;
-            state.width = area.width;
-            state.theme = Some(theme);
-            state.source = agent;
+            state.key = key;
             state.rendered.clear();
         }
         let showing = match (&pane.source, agent) {
             (TranscriptSource::Value(conversation), _) => {
-                Showing::Value(conversation, entity, changed_panes.contains(&entity))
+                Showing::Value(conversation, state.conversation_dirty)
             }
-            (_, Some(agent)) => Showing::Agent(agent, changed_agents.contains(&agent)),
+            (_, Some(agent)) => Showing::Agent(agent, state.conversation_dirty),
             (_, None) => Showing::Nothing,
         };
         let cached = std::mem::take(&mut state.rendered);
@@ -281,22 +302,24 @@ pub(crate) fn lay_out_panes(
             world,
             (&mut state.transcript, &mut renderers),
             (&view, &showing, area.width),
-        )
-        .unwrap_or_default();
-        state.rendered = renderers.cached.into_inner();
+        );
+        // Only a layout that read its sources brought the rows up to date.
+        state.conversation_dirty &= parts.is_none();
+        let parts = parts.unwrap_or_default();
+        state.rendered = renderers.cached;
         let visible = state.transcript.visible(
             &parts,
             (area.width, usize::from(area.height)),
             &mut state.scroll,
             &view.highlights,
         );
+        let on_screen = visible.first..visible.first + visible.rows.len();
         // Copying every row as text costs the whole transcript, so only a
         // pane whose rows a plugin reads gets them.
         let drawn = world.get::<DrawnTranscript>(entity).is_some().then(|| {
-            let on_screen = visible.first..visible.first + visible.rows.len();
             state
                 .transcript
-                .laid_out(agent, &parts, &view.highlights, on_screen)
+                .laid_out(agent, &parts, &view.highlights, on_screen.clone())
                 .at(area)
         });
         let selected = view
@@ -304,6 +327,7 @@ pub(crate) fn lay_out_panes(
             .as_ref()
             .and_then(|item| state.transcript.rows_of(&parts, item));
         state.rows = decorate(visible.rows, visible.first, selected, &theme);
+        state.on_screen = on_screen;
         state.below = visible.below;
         state.parts = parts;
         state.area = area;
@@ -363,29 +387,27 @@ pub(crate) fn draw_panes(
             buffer.set_style(area, row.style);
             row.render(area, buffer);
         }
-        draw_below(buffer, state.below, state.area, &theme);
+        let text = match state.below {
+            Below::Nothing => continue,
+            Below::More => " ↓ more below (PgDn) ",
+            Below::New => " ↓ new output (PgDn) ",
+        };
+        let width = u16::try_from(Span::from(text).width()).unwrap_or(u16::MAX);
+        // A pane of one row keeps it for text.
+        if state.area.height >= 2 && state.area.width >= width {
+            let marker = Rect::new(
+                state.area.right() - width,
+                state.area.bottom() - 1,
+                width,
+                1,
+            );
+            Clear.render(marker, buffer);
+            Line::from(text)
+                .bold()
+                .style(theme.selection())
+                .render(marker, buffer);
+        }
     }
-}
-
-/// A marker at the bottom right of a pane scrolled up: what is below and
-/// how to get there.
-fn draw_below(buffer: &mut ratatui::buffer::Buffer, below: Below, area: Rect, theme: &Theme) {
-    let text = match below {
-        Below::Nothing => return,
-        Below::More => " ↓ more below (PgDn) ",
-        Below::New => " ↓ new output (PgDn) ",
-    };
-    let width = u16::try_from(Span::from(text).width()).unwrap_or(u16::MAX);
-    // A pane of one row keeps it for text.
-    if area.height < 2 || area.width < width {
-        return;
-    }
-    let marker = Rect::new(area.right() - width, area.bottom() - 1, width, 1);
-    Clear.render(marker, buffer);
-    Line::from(text)
-        .bold()
-        .style(theme.selection())
-        .render(marker, buffer);
 }
 
 #[cfg(test)]

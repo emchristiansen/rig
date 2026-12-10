@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 
 use super::Message;
 use crate::completion::{CompletionRequest, CompletionResponse};
-use crate::providers::anthropic::extension::AnthropicExt;
+use crate::providers::anthropic::extension::reply;
 use crate::providers::anthropic::streaming::MessagesDecoder;
 use crate::providers::anthropic::wire::{
-    ANTHROPIC, AnthropicConfig, Dialect, MINIMAX, MOONSHOT, Messages, XIAOMIMIMO, ZAI,
+    ANTHROPIC, AnthropicConfig, Dialect, MINIMAX, MOONSHOT, Messages, Quirks, XIAOMIMIMO, ZAI,
 };
 use crate::wire::document::rebuild;
 use crate::wire::{Mode, WireFrame};
@@ -23,7 +23,7 @@ fn frame(event: &Value) -> WireFrame {
 /// The document `events` rebuild.
 fn rebuilt(events: &[Value]) -> Value {
     rebuild(
-        &MessagesDecoder::default(),
+        &MessagesDecoder::new(Quirks::anthropic()),
         Message::default(),
         events.iter().map(frame),
     )
@@ -244,49 +244,64 @@ fn server_tools_unary() -> Value {
 }
 
 /// Server-tool blocks and a `fallback` arrive whole and are kept, and every
-/// field `AnthropicExtras` reads is read the same from both replies.
+/// Anthropic reply key reads the same from both replies.
 #[test]
 fn server_tools_a_fallback_and_the_container_read_the_same_both_ways() {
     let wire = AnthropicConfig::new("sk-test").completion("claude-opus-5-5");
     assert_eq!(rebuilt(&server_tools()), server_tools_unary());
     let unary = server_tools_unary();
-    let extras = |mode, frames, raw| {
-        decoded(&wire, mode, frames, raw)
-            .extras::<AnthropicExt>()
-            .expect("an Anthropic reply")
-            .expect("the extras read")
-    };
-    let from_body = extras(
+    let from_body = decoded(
+        &wire,
         Mode::Unary,
         vec![WireFrame::Text(unary.to_string())],
         unary.clone(),
     );
-    let from_stream = extras(
+    let from_stream = decoded(
+        &wire,
         Mode::Streaming,
         server_tools().iter().map(frame).collect(),
         Value::Null,
     );
-    assert_eq!(from_stream, from_body);
+    let fields = |response: &CompletionResponse| {
+        let text = [
+            reply::STOP_REASON,
+            reply::STOP_SEQUENCE,
+            reply::SERVICE_TIER,
+            reply::INFERENCE_GEO,
+            reply::SPEED,
+            reply::FALLBACK_MODEL,
+        ]
+        .map(|key| response.extra(key).expect("the field reads"));
+        let typed = (
+            response
+                .extra(reply::STOP_DETAILS)
+                .expect("the field reads"),
+            response
+                .extra(reply::CACHE_CREATION)
+                .expect("the field reads"),
+            response
+                .extra(reply::SERVER_TOOL_USE)
+                .expect("the field reads"),
+            response.extra(reply::CONTAINER).expect("the field reads"),
+        );
+        (text, typed)
+    };
+    let (text, (_, cache_creation, server_tool_use, container)) = fields(&from_stream);
+    assert_eq!(fields(&from_stream), fields(&from_body));
+    let [stop_reason, _, _, _, speed, fallback_model] = text;
+    assert_eq!(fallback_model.as_deref(), Some("claude-opus-4-8"));
+    assert_eq!(speed.as_deref(), Some("fast"));
+    assert_eq!(stop_reason.as_deref(), Some("end_turn"));
     assert_eq!(
-        from_stream.fallback_model.as_deref(),
-        Some("claude-opus-4-8")
-    );
-    assert_eq!(from_stream.speed.as_deref(), Some("fast"));
-    assert_eq!(from_stream.stop_reason.as_deref(), Some("end_turn"));
-    assert_eq!(
-        from_stream.container.map(|container| container.id),
+        container.map(|container| container.id),
         Some("cont_1".to_owned())
     );
     assert_eq!(
-        from_stream
-            .server_tool_use
-            .map(|used| used.web_search_requests),
+        server_tool_use.map(|used| used.web_search_requests),
         Some(1)
     );
     assert_eq!(
-        from_stream
-            .cache_creation
-            .map(|cache| cache.ephemeral_5m_input_tokens),
+        cache_creation.map(|cache| cache.ephemeral_5m_input_tokens),
         Some(2)
     );
 }
@@ -384,5 +399,44 @@ fn a_gateway_without_block_starts_still_rebuilds_its_text() {
             "stop_reason": "end_turn",
             "usage": {"output_tokens": 1}
         })
+    );
+}
+
+/// A wire index is a name, never a size: a block at `usize::MAX` is the
+/// first block of `content`, and its deltas reach it.
+#[test]
+fn a_huge_block_index_sizes_nothing() {
+    let huge = usize::MAX;
+    let document = rebuilt(&[
+        message_start("claude-x", json!({"input_tokens": 1, "output_tokens": 1})),
+        start(huge, json!({"type": "text", "text": ""})),
+        delta(huge, json!({"type": "text_delta", "text": "hi"})),
+        stop(huge),
+    ]);
+    assert_eq!(
+        document.pointer("/content"),
+        Some(&json!([{"type": "text", "text": "hi"}]))
+    );
+}
+
+/// A block left open when a whole `message` replaced the document starts
+/// again after a repeated envelope: its index never closed, so the start is
+/// the block's own, not a replay to skip with its deltas.
+#[test]
+fn a_block_restarted_after_a_whole_message_is_kept() {
+    let usage = json!({"input_tokens": 1, "output_tokens": 1});
+    let block = json!({"type": "text", "text": ""});
+    let document = rebuilt(&[
+        message_start("claude-x", usage.clone()),
+        start(0, block.clone()),
+        json!({"type": "message", "role": "assistant", "content": []}),
+        message_start("claude-x", usage),
+        start(0, block),
+        delta(0, json!({"type": "text_delta", "text": "hi"})),
+        stop(0),
+    ]);
+    assert_eq!(
+        document.pointer("/content"),
+        Some(&json!([{"type": "text", "text": "hi"}]))
     );
 }

@@ -4,16 +4,15 @@ mod completion;
 mod embeddings;
 pub mod history;
 pub mod history_conformance;
-pub mod observations;
 #[cfg(test)]
 pub(crate) mod provider_extensions;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(target_family = "wasm"))]
 pub mod raw_parity;
 mod relay;
 mod streaming;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(target_family = "wasm"))]
 pub mod streaming_conformance;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(target_family = "wasm"))]
 mod streaming_conformance_suite;
 mod trace_capture;
 mod tracing_isolation;
@@ -55,6 +54,14 @@ pub(crate) fn json_body(request: &http::Request<crate::wire::Body>) -> serde_jso
 /// document as a transport reports it (`Null` for none).
 #[cfg(test)]
 pub(crate) use crate::driver::decode_reply;
+
+/// Issue the call ids of every reply whose fold this thread creates from
+/// `seed`, each reply from the seed's start, until it is called with `None`.
+/// A reply draws its seed when its fold is created, so a test that decodes
+/// the same frames twice under one seed compares the two outputs whole.
+pub fn seed_call_ids(seed: Option<u128>) {
+    crate::completion::message::CallIds::seed(seed);
+}
 
 /// The documents a prepared request sent, as `(id, text)`: `prepare` folds
 /// a request's documents into its first user message as `<file id: ...>`

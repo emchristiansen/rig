@@ -25,7 +25,8 @@ fn app(settings: &str, flagged: bool, store: Option<&MemoryStore>) -> App {
     if let Some(store) = store {
         app.insert_resource(SessionStore::new(store.clone()));
     }
-    app.add_plugins(TrafficPlugin);
+    // `AgentPlugin` puts `Persist` on `MainScheduleOrder`, so `exit` runs `flush`.
+    app.add_plugins((AgentPlugin, TrafficPlugin));
     app
 }
 
@@ -40,10 +41,12 @@ fn request(app: &mut App) -> bool {
         )));
     Request::post("https://example.com/v1/messages")
         .header("x-api-key", KEY)
-        .body(Bytes::from_static(b"{\"model\":\"m\"}"))
+        .body(Bytes::from_static(b"{\"model\":\"m\"}").into())
         .ok()
-        .and_then(|request| bevy_tasks::block_on(http.send::<_, Bytes>(request)).ok())
-        .and_then(|response| bevy_tasks::block_on(response.into_body()).ok())
+        .and_then(|request| bevy_tasks::block_on(http.send(request)).ok())
+        .and_then(|response| {
+            bevy_tasks::block_on(rig_core::http_client::read_all(response.into_body())).ok()
+        })
         .is_some()
 }
 
@@ -96,7 +99,11 @@ fn the_flag_records_even_when_the_setting_is_false() {
 #[test]
 fn off_declares_the_flag_but_installs_no_recorder_or_transport() {
     let store = MemoryStore::default();
-    let mut app = app("", false, Some(&store));
+    let mut app = App::new();
+    app.insert_resource(Settings::default())
+        .insert_resource(Invoked::default())
+        .insert_resource(SessionStore::new(store.clone()))
+        .add_plugins(TrafficPlugin);
     app.finish();
     assert!(!app.world().contains_resource::<Traffic>());
     assert!(!app.world().contains_resource::<Models>());

@@ -19,7 +19,7 @@ use rig_core::providers::chatgpt;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_live::chatgpt as realtime;
 use rig_live::support::{CallerIdentity, CodexIdentity};
-use rig_webrtc::{LivePeer, OpusPacket};
+use rig_live_webrtc::{LivePeer, OpusPacket};
 
 /// One 20 ms Opus frame of silence.
 const OPUS_SILENCE: [u8; 3] = [0xf8, 0xff, 0xfe];
@@ -55,7 +55,7 @@ async fn a_live_call_starts_reports_usage_and_closes() {
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after the epoch")
         .as_nanos();
-    let conversation_id = format!("rig-webrtc-live-call-{started_at}");
+    let conversation_id = format!("rig-live-webrtc-live-call-{started_at}");
     let conversation =
         CodexIdentity::from_ids(conversation_id.clone(), conversation_id).expect("valid ids");
     let calls = realtime::LiveCalls::new(provider, conversation)

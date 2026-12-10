@@ -1,11 +1,15 @@
+use std::future::Future;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::models::ModelsPlugin;
 use rig_basics::subagents::SubagentsPlugin;
 use rig_core::completion::CompletionRequest;
-use rig_core::http_client::{HeaderMap, StatusCode};
+use rig_core::http_client::{
+    BoxedStream, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response, StatusCode,
+};
 use rig_core::providers::registry::ConnectOptions;
 use rig_core::test_utils::MockCompletionModel;
+use rig_core::wasm_compat::WasmCompatSend;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, app_on, calls, collect, first_agent, log_ended, reply, run_until,
@@ -230,52 +234,34 @@ struct Seen(Arc<Mutex<Vec<(HeaderMap, Value)>>>);
 struct Refusing(Seen);
 
 impl Refusing {
-    fn refuse<T>(&self, request: Request<Bytes>) -> http_client::Result<T> {
-        let body = serde_json::from_slice(request.body()).unwrap_or_default();
+    fn refuse(&self, request: Request<RequestBody>) -> http_client::Result<Response<BoxedStream>> {
+        let body = match request.body() {
+            RequestBody::Bytes(body) => serde_json::from_slice(body).unwrap_or_default(),
+            RequestBody::Multipart(_) => Default::default(),
+        };
         let kept = (request.headers().clone(), body);
         self.0
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(kept);
-        Err(http_client::Error::InvalidStatusCodeWithDetails {
-            status: StatusCode::BAD_REQUEST,
-            body: "refused by the test".to_owned(),
-            headers: HeaderMap::new(),
-        })
+        let body: BoxedStream = Box::pin(futures::stream::iter([Ok(Bytes::from_static(
+            b"refused by the test",
+        ))]));
+        Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(body)
+            .map_err(http_client::Error::Protocol)
     }
 }
 
 impl HttpClientExt for Refusing {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
-        std::future::ready(self.refuse(req.map(Into::into)))
-    }
-
-    fn send_multipart<U>(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        std::future::ready(Err(http_client::Error::StreamEnded))
-    }
-
-    fn send_streaming<T>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        std::future::ready(self.refuse(req.map(Into::into)))
+        std::future::ready(self.refuse(req))
     }
 }
 
@@ -368,7 +354,4 @@ seed = 7
     assert_eq!(streams, Some(true), "the wire's own fields stay");
 }
 
-#[test]
-fn stages_are_ordered_with_the_defaults() {
-    rig_defaults_test_support::assert_stages_ordered(ModelParamsPlugin);
-}
+rig_defaults_test_support::stages_ordered_test!(ModelParamsPlugin);

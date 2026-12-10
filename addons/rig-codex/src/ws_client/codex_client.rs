@@ -22,7 +22,7 @@ use crate::responses_api::websocket::codex::{OPENAI_BETA_HEADER, RESPONSES_WEBSO
 use crate::responses_api::wire::{CodexRequestError, CodexResponses, set};
 use rig_http::http_client::{NoBody, Request, Result};
 use rig_http::wasm_compat::WasmCompatSend;
-use rig_http::ws_client::{BoxedWebSocketConnection, ConnectOptions, WebSocketClientExt};
+use rig_http::ws_client::{ConnectOptions, WebSocket, WebSocketClientExt};
 
 /// A [`WebSocketClientExt`] that applies a Codex wire's settings to every
 /// handshake before `inner` opens it.
@@ -69,7 +69,7 @@ impl<W: WebSocketClientExt> WebSocketClientExt for CodexWebSocketClient<W> {
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> impl Future<Output = Result<BoxedWebSocketConnection>> + WasmCompatSend {
+    ) -> impl Future<Output = Result<WebSocket>> + WasmCompatSend {
         let prepared = self.prepare(request);
         let inner = self.inner.clone();
         async move { inner.connect(prepared?, options).await }

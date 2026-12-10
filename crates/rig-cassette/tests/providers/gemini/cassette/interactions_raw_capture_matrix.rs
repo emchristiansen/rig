@@ -1,48 +1,24 @@
-//! Feature matrix for raw provider response capture on the Gemini
-//! Interactions API (`POST /v1beta/interactions`) unary seam.
-//!
-//! # The feature
+//! Raw provider response capture on the Gemini Interactions API
+//! (`POST /v1beta/interactions`) unary seam.
 //!
 //! Raw capture is always on: the driver puts the provider's reply body,
-//! parsed as JSON, onto [`rig::completion::CompletionResponse::raw`] — here
-//! the API's own interaction document, verbatim. There is no opt-in and
-//! nothing about it reaches the wire; `raw` is required at construction, so
-//! there is no response without the document that produced it and no way
-//! for capture to be "not requested".
+//! parsed as JSON, onto [`rig::completion::CompletionResponse::raw`], here
+//! the API's own interaction document verbatim. The normalized response is
+//! folded by one decoder out of these same bytes, so the identity, finish
+//! reason, model and usage read off `raw` always agree with it.
 //!
-//! # Matrix
-//!
-//! `expected` is what the caller observes on the normalized response. Every
-//! recorded cell re-derives its premise from its own fixture bytes after the
-//! wrapper returns: the recorded interaction must have completed and carry the
-//! lifecycle fields the cells read.
-//!
-//! | # | Cell | Dimension | expected | Status |
-//! |---|------|-----------|----------|--------|
-//! | 1 | `raw_roundtrips_interaction` | document access | `raw` reads back as the interaction document, and its provider-native fields agree with the normalized response | recorded |
-//! | 2 | `raw_exposes_lifecycle_fields` | un-normalized fields | `object` / `status` spelling / `steps` == fixture, absent from the normalized response | recorded |
-//!
-//! Every cell is recorded: `GEMINI_API_KEY` was available and the seam under
-//! test is the plain non-streaming interactions route.
-//!
-//! Cell 1 also carries the "one story" contract: the normalized response was
-//! folded by one decoder out of these very bytes, so the identity, finish
-//! reason, model and usage read off `raw` are the ones the response reports —
-//! `raw` and the normalized response can never disagree about the turn they
-//! describe.
-//!
-//! The un-normalized fields of choice are the interaction's lifecycle
-//! envelope: `object` (`"interaction"`), the wire spelling of `status`
-//! (`"completed"`, which normalizes to rig's `Stop`), and the `steps` log —
-//! the interaction `id` is normalized into `response_id` *and* scrubbed into
-//! the fixture, so it cannot prove anything against the recorded bytes.
+//! The un-normalized fields the cells read are the lifecycle envelope:
+//! `object`, the wire spelling of `status`, and the `steps` log. The
+//! interaction `id` is not used, since it is scrubbed in the fixture. Every
+//! cell re-derives its premise from its own fixture bytes after the wrapper
+//! returns.
 
 use rig::completion::FinishReason;
-use rig::providers::gemini::extension::{GeminiExt, InteractionStatus};
+use rig::providers::gemini::extension::{InteractionStatus, reply};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
-use super::super::support::with_gemini_interactions_cassette;
+use super::super::support::with_gemini_cassette;
 use crate::support::{json_contains_key, normalized_without_raw};
 use rig::completion::CompletionRequest;
 
@@ -88,7 +64,7 @@ fn assert_recorded_completed_interaction(scenario: &str) -> Value {
 #[tokio::test]
 async fn raw_roundtrips_interaction() {
     const SCENARIO: &str = "interactions_raw_capture_matrix/raw_roundtrips_interaction";
-    with_gemini_interactions_cassette(
+    with_gemini_cassette(
         "interactions_raw_capture_matrix/raw_roundtrips_interaction",
         |client| async move {
             let model = client.interactions(MODEL);
@@ -149,7 +125,7 @@ async fn raw_exposes_lifecycle_fields() {
     const SCENARIO: &str = "interactions_raw_capture_matrix/raw_exposes_lifecycle_fields";
     let observed: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&observed);
-    with_gemini_interactions_cassette(
+    with_gemini_cassette(
         "interactions_raw_capture_matrix/raw_exposes_lifecycle_fields",
         |client| async move {
             let model = client.interactions(MODEL);
@@ -171,20 +147,32 @@ async fn raw_exposes_lifecycle_fields() {
             assert_eq!(response.finish_reason(), Some(FinishReason::Stop));
 
             // The typed extras read the same recorded interaction.
-            let extras = response
-                .extras::<GeminiExt>()
-                .expect("an Interactions reply has Gemini extras")
-                .expect("the recorded interaction holds the extras' shape");
+            let text = |key| response.extra(key).expect("the field reads");
             assert_eq!(
-                extras.id.as_deref(),
+                text(reply::ID).as_deref(),
                 Some("v1_Chd6YTZ5YXAtVElLYkFxdHNQN28yMnVBaxIXemE2eWFwLVRJS2JBcXRzUDdvMjJ1QWs")
             );
-            assert_eq!(extras.status, Some(InteractionStatus::Completed));
-            assert_eq!(extras.service_tier.as_deref(), Some("standard"));
+            assert_eq!(
+                response.extra(reply::STATUS).expect("the field reads"),
+                Some(InteractionStatus::Completed)
+            );
+            assert_eq!(
+                text(reply::INTERACTION_SERVICE_TIER).as_deref(),
+                Some("standard")
+            );
             // The recorder's scrubbed timestamps.
-            assert_eq!(extras.created.as_deref(), Some("1970-01-01T00:00:00Z"));
-            assert_eq!(extras.updated.as_deref(), Some("1970-01-01T00:00:00Z"));
-            let input = extras.input_tokens_by_modality.unwrap_or_default();
+            assert_eq!(
+                text(reply::CREATED).as_deref(),
+                Some("1970-01-01T00:00:00Z")
+            );
+            assert_eq!(
+                text(reply::UPDATED).as_deref(),
+                Some("1970-01-01T00:00:00Z")
+            );
+            let input = response
+                .extra(reply::INPUT_TOKENS_BY_MODALITY)
+                .expect("the field reads")
+                .unwrap_or_default();
             assert_eq!(
                 input
                     .iter()
@@ -193,7 +181,10 @@ async fn raw_exposes_lifecycle_fields() {
                 [(Some("text"), Some(12))]
             );
             assert_eq!(
-                extras.model_version, None,
+                response
+                    .extra(reply::MODEL_VERSION)
+                    .expect("the field reads"),
+                None,
                 "a GenerateContent field on an Interactions reply"
             );
         },

@@ -1,4 +1,4 @@
-use crate::common::{WORD_DEFINITIONS, mock_embeddings, openai_client, skip_if_docker_unavailable};
+use crate::common::{WORD_DEFINITIONS, mock_embeddings, openai_client};
 use rig::postgres::{PgSearchFilter, PostgresSessionStore, PostgresVectorStore};
 use rig::providers::openai;
 use rig::vector_store::request::SearchFilter;
@@ -34,9 +34,6 @@ struct Word {
 /// Two pools, as two workers hold, on one database with no tables yet.
 #[tokio::test]
 async fn session_store_keeps_the_contract() {
-    if skip_if_docker_unavailable("session_store_keeps_the_contract") {
-        return;
-    }
     let container = start_container().await;
     let host = container.get_host().await.unwrap().to_string();
     let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
@@ -50,18 +47,50 @@ async fn session_store_keeps_the_contract() {
         PostgresSessionStore::open(pool().await.unwrap()),
         PostgresSessionStore::open(pool().await.unwrap()),
     );
-    rig_memory::conformance::check_store(&first.unwrap(), &second.unwrap())
+    let (first, second) = (first.unwrap(), second.unwrap());
+    rig_memory::conformance::check_store(&first, &second)
         .await
         .unwrap();
+
+    // Scoped sessions keep the contract, isolate sibling prefixes and LIKE
+    // metacharacters, stay hidden from unscoped listings, and reject NUL/slash.
+    use rig_memory::AsyncStore;
+    let s1_a = first.session("s1").unwrap();
+    let s1_b = second.session("s1").unwrap();
+    rig_memory::conformance::check_store(&s1_a, &s1_b)
+        .await
+        .unwrap();
+    let s10 = first.session("s10").unwrap();
+    let s_under = first.session("s_1").unwrap();
+    let s_pct = first.session("s%1").unwrap();
+    s10.append_log_async("only_s10", 0, b"10\n").await.unwrap();
+    s_under.write_file_async("f", b"under").await.unwrap();
+    s_pct.write_file_async("f", b"pct").await.unwrap();
+    assert!(
+        !s1_a
+            .logs_async()
+            .await
+            .unwrap()
+            .contains(&"only_s10".to_owned())
+    );
+    assert!(
+        !first
+            .logs_async()
+            .await
+            .unwrap()
+            .contains(&"only_s10".to_owned())
+    );
+    assert!(!first.files_async().await.unwrap().contains(&"f".to_owned()));
+    assert_eq!(s_under.read_file_async("f").await.unwrap(), b"under");
+    assert_eq!(s_pct.read_file_async("f").await.unwrap(), b"pct");
+    assert!(first.session("a\0b").is_err());
+    assert!(first.session("a/b").is_err());
 }
 
 /// A store opened on a schema of its own makes its tables there, though
 /// `public`, later on the search path, already holds a store's.
 #[tokio::test]
 async fn session_store_keeps_to_its_schema() {
-    if skip_if_docker_unavailable("session_store_keeps_to_its_schema") {
-        return;
-    }
     let container = start_container().await;
     let host = container.get_host().await.unwrap().to_string();
     let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
@@ -86,10 +115,6 @@ async fn session_store_keeps_to_its_schema() {
 
 #[tokio::test]
 async fn vector_search_test() {
-    if skip_if_docker_unavailable("vector_search_test") {
-        return;
-    }
-
     let container = start_container().await;
 
     let host = container.get_host().await.unwrap().to_string();

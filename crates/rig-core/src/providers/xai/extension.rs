@@ -1,21 +1,15 @@
-//! xAI's typed request options and reply extras, on Chat Completions and
+//! xAI's typed request options and reply keys, on Chat Completions and
 //! Responses alike (<https://docs.x.ai/developers/cost-tracking>).
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::xai::extension::{XaiOptions};
+//! use rig_core::providers::xai::extension as xai;
 //!
-//! let options = XaiOptions::new().prompt_cache_key("conversation-42");
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").opt(xai::PROMPT_CACHE_KEY, "conversation-42");
 //! # let _ = request;
 //! ```
 
-use serde::Serialize;
-use serde_json::Value;
-
-use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
-use crate::message::Api;
+use crate::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 
 /// xAI's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,72 +17,45 @@ pub struct XaiExt;
 
 impl ProviderExtension for XaiExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = XaiOptions;
-    type Extras = XaiExtras;
 }
 
-/// xAI's request options.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct XaiOptions {
-    /// The fields both routes take.
-    #[serde(rename = "*")]
-    pub shared: XaiShared,
+/// The keys xAI takes, on both routes.
+#[derive(Clone, Copy, Debug)]
+pub struct XaiShared(());
+
+impl Supports<XaiShared> for XaiExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// The fields xAI takes on both routes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct XaiShared {
-    /// Routes requests that share a prefix to the same cache.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_key: Option<String>,
+impl OptionSchema for XaiShared {
+    type Provider = XaiExt;
 }
 
-impl XaiOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// `prompt_cache_key`: routes requests that share a prefix to the same
+/// cache.
+pub const PROMPT_CACHE_KEY: Opt<XaiShared, String> = Opt::new(XaiShared(()), &["prompt_cache_key"]);
 
-    /// Route the prompt cache by `key`.
-    pub fn prompt_cache_key(mut self, key: impl Into<String>) -> Self {
-        self.shared.prompt_cache_key = Some(key.into());
-        self
-    }
-}
+/// xAI's reply keys, from `usage` on both routes.
+pub mod reply {
+    use serde_json::Value;
 
-impl ExtensionOptions for XaiOptions {
-    type Ext = XaiExt;
-}
+    use super::XaiShared;
+    use crate::completion::Extra;
 
-/// xAI's reply fields, from `usage` on both routes. Each is `None` when
-/// the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct XaiExtras {
-    /// The request's cost in ticks of 10^-10 USD.
-    pub cost_in_usd_ticks: Option<u64>,
-    /// Search sources the request read.
-    pub num_sources_used: Option<u64>,
-    /// Server-side tool calls the request made.
-    pub num_server_side_tools_used: Option<u64>,
-    /// Server-side tool calls per tool, such as `web_search_calls`.
-    pub server_side_tool_usage_details: Option<Value>,
-}
-
-impl ReplyExtras for XaiExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            cost_in_usd_ticks: reply_field(raw, "/usage/cost_in_usd_ticks")?,
-            num_sources_used: reply_field(raw, "/usage/num_sources_used")?,
-            num_server_side_tools_used: reply_field(raw, "/usage/num_server_side_tools_used")?,
-            server_side_tool_usage_details: reply_field(
-                raw,
-                "/usage/server_side_tool_usage_details",
-            )?,
-        })
-    }
+    /// `usage.cost_in_usd_ticks`: the request's cost in ticks of 10^-10 USD.
+    pub const COST_IN_USD_TICKS: Extra<XaiShared, u64> =
+        Extra::new(XaiShared(()), &["usage", "cost_in_usd_ticks"]);
+    /// `usage.num_sources_used`: search sources the request read.
+    pub const NUM_SOURCES_USED: Extra<XaiShared, u64> =
+        Extra::new(XaiShared(()), &["usage", "num_sources_used"]);
+    /// `usage.num_server_side_tools_used`: server-side tool calls the
+    /// request made.
+    pub const NUM_SERVER_SIDE_TOOLS_USED: Extra<XaiShared, u64> =
+        Extra::new(XaiShared(()), &["usage", "num_server_side_tools_used"]);
+    /// `usage.server_side_tool_usage_details`: server-side tool calls per
+    /// tool, such as `web_search_calls`.
+    pub const SERVER_SIDE_TOOL_USAGE_DETAILS: Extra<XaiShared, Value> =
+        Extra::new(XaiShared(()), &["usage", "server_side_tool_usage_details"]);
 }
 
 #[cfg(test)]

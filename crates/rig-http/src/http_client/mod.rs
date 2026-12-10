@@ -1,9 +1,9 @@
 //! Transport-independent HTTP requests, lazy response bodies, and errors.
 //!
 //! ```
-//! use rig_http::http_client::{NoBody, Request};
+//! use rig_http::http_client::{Bytes, Request};
 //!
-//! let request = Request::get("https://example.com/v1/models").body(NoBody)?;
+//! let request = Request::get("https://example.com/v1/models").body(Bytes::new())?;
 //! assert_eq!(request.uri().path(), "/v1/models");
 //! # Ok::<(), rig_http::http_client::Error>(())
 //! ```
@@ -21,8 +21,17 @@ pub use erased::DynHttpClient;
 pub use middleware::{Exchange, HttpMiddleware};
 pub use multipart::MultipartForm;
 
-/// Why an HTTP request failed: a protocol or header error, a non-success reply, the
-/// transport's own error, or a client that could not be built.
+/// A boxed error: `Send + Sync` except on wasm.
+#[cfg(not(target_family = "wasm"))]
+pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// A boxed error: `Send + Sync` except on wasm.
+#[cfg(target_family = "wasm")]
+pub type BoxError = Box<dyn std::error::Error + 'static>;
+
+/// Why an HTTP request failed: a protocol or header error, a non-success
+/// reply a caller rejected ([`reject_non_success`]), or the transport's own
+/// error, which says whether sending the same request again may work.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -30,8 +39,8 @@ pub enum Error {
     #[error("Http error: {0}")]
     Protocol(#[from] http::Error),
     /// Failed HTTP response preserving its status, body, and headers.
-    /// Transport failures without a response use [`Self::Instance`], a
-    /// protocol variant, or [`Self::Unbuilt`] when no client could be built.
+    /// Transport failures without a response use [`Self::Transient`],
+    /// [`Self::Permanent`] or a protocol variant.
     #[error("Invalid status code {status} with message: {body}")]
     InvalidStatusCodeWithDetails {
         /// The non-success status.
@@ -41,39 +50,22 @@ pub enum Error {
         /// The failed response's headers, verbatim.
         headers: http::HeaderMap,
     },
-    /// A header value with characters a header cannot carry.
-    #[error("Header value outside of legal range: {0}")]
-    InvalidHeaderValue(#[from] http::header::InvalidHeaderValue),
-    /// The request builder failed earlier, so its headers cannot be read.
-    #[error("Request in error state, cannot access headers")]
-    NoHeaders,
     /// The response stream ended before it was done.
     #[error("Stream ended")]
     StreamEnded,
     /// The response's content type was not the one expected.
     #[error("Invalid content type was returned: {0:?}")]
     InvalidContentType(HeaderValue),
-    /// The transport's own error, without a response.
-    #[cfg(not(target_family = "wasm"))]
+    /// The transport failed without a reply, and sending the same request
+    /// again may work: a refused or reset connection, a timeout, a body cut
+    /// short.
     #[error("Http client error: {0}")]
-    Instance(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
-
-    /// The transport's own error, without a response.
-    #[cfg(target_family = "wasm")]
+    Transient(#[source] BoxError),
+    /// The transport failed without a reply, and sending the same request
+    /// again fails the same way: a request it cannot send as it is, missing
+    /// credentials, a client that could not be built.
     #[error("Http client error: {0}")]
-    Instance(#[from] Box<dyn std::error::Error + 'static>),
-
-    /// The transport's client could not be built, so nothing was sent.
-    /// Sending again fails the same way.
-    #[cfg(not(target_family = "wasm"))]
-    #[error("Http client unavailable: {0}")]
-    Unbuilt(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
-
-    /// The transport's client could not be built, so nothing was sent.
-    /// Sending again fails the same way.
-    #[cfg(target_family = "wasm")]
-    #[error("Http client unavailable: {0}")]
-    Unbuilt(#[source] Box<dyn std::error::Error + 'static>),
+    Permanent(#[source] BoxError),
 }
 
 impl Error {
@@ -105,23 +97,9 @@ impl Error {
     }
 
     /// Returns the failed response's headers, when this error preserved them.
-    ///
-    /// The following example reads the seconds form of `Retry-After`:
-    ///
-    /// ```
-    /// # use rig_http::http_client::Error;
-    /// # use std::time::Duration;
-    /// fn retry_after(error: &Error) -> Option<Duration> {
-    ///     let seconds = error
-    ///         .non_success_headers()?
-    ///         .get(http::header::RETRY_AFTER)?
-    ///         .to_str()
-    ///         .ok()?
-    ///         .parse()
-    ///         .ok()?;
-    ///     Some(Duration::from_secs(seconds))
-    /// }
-    /// ```
+    /// Don't parse `Retry-After` from them by hand: a provider error carries
+    /// these headers into rig-core's `ErrorReport`, whose `retry_after` reads
+    /// every form of the wait a provider asks for.
     ///
     /// Returns `None` for a response-less failure: every non-success error
     /// carries its headers.
@@ -137,46 +115,78 @@ impl Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    /// Wrap a transport's native error as [`Error::Instance`]. Transports use
-    /// this for response-less failures (connect, decode, timeout); non-success
-    /// responses go through [`Error::non_success_with_details`] instead so the
-    /// status stays inspectable.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn instance<E: std::error::Error + Send + Sync + 'static>(error: E) -> Self {
-        Self::Instance(error.into())
+    /// Whether sending the same request again may pass: after `StreamEnded`
+    /// and what the transport called [`Error::Transient`] it may, a status
+    /// decides through [`retryable_status`], and after anything else
+    /// (protocol, header and content-type errors, [`Error::Permanent`]) it
+    /// does not. A retry may repeat a request the server already processed.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::StreamEnded | Self::Transient(_) => true,
+            Self::InvalidStatusCodeWithDetails { status, .. } => {
+                retryable_status(Some(status.as_u16()))
+            }
+            _ => false,
+        }
     }
 
-    /// Wrap a transport's native error as [`Error::Instance`].
-    #[cfg(target_family = "wasm")]
-    pub fn instance<E: std::error::Error + 'static>(error: E) -> Self {
-        Self::Instance(error.into())
+    /// A transport's own error after which sending the same request again
+    /// may work, such as a reset connection or a timeout. A non-success
+    /// reply goes through [`Error::non_success_with_details`] instead, so its
+    /// status decides.
+    pub fn transient(error: impl Into<BoxError>) -> Self {
+        Self::Transient(error.into())
     }
 
-    /// Wrap why a transport's client could not be built as
-    /// [`Error::Unbuilt`].
-    #[cfg(not(target_family = "wasm"))]
-    pub fn unbuilt<E: std::error::Error + Send + Sync + 'static>(error: E) -> Self {
-        Self::Unbuilt(error.into())
-    }
-
-    /// Wrap why a transport's client could not be built as
-    /// [`Error::Unbuilt`].
-    #[cfg(target_family = "wasm")]
-    pub fn unbuilt<E: std::error::Error + 'static>(error: E) -> Self {
-        Self::Unbuilt(error.into())
+    /// A transport's own error that sending the same request again meets
+    /// again, such as a request it cannot send or a client it could not
+    /// build.
+    pub fn permanent(error: impl Into<BoxError>) -> Self {
+        Self::Permanent(error.into())
     }
 }
 
-/// A response body that is read when awaited.
-pub type LazyBody<T> = WasmBoxedFuture<'static, Result<T>>;
+/// The one status → retryable table.
+///
+/// Request Timeout (408), Too Early (425), Too Many Requests (429) and every
+/// server error (5xx) are retryable; every other status is not. A missing
+/// status decides nothing here: a failure with no status is classified by
+/// what its transport called it ([`Error::Transient`] or
+/// [`Error::Permanent`]), not by what it lacks.
+pub const fn retryable_status(status: Option<u16>) -> bool {
+    match status {
+        None => false,
+        Some(408 | 425 | 429) => true,
+        Some(s) => s >= 500 && s <= 599,
+    }
+}
 
-/// The body of a streaming response: the transport's own chunks, boxed.
-pub type BoxedStream = std::pin::Pin<Box<dyn WasmCompatSendStream<InnerItem = Result<Bytes>>>>;
+/// A response body: the transport's own chunks, boxed.
+pub type BoxedStream = WasmBoxedStream<'static, Result<Bytes>>;
 
-/// A response whose body streams.
-pub type StreamingResponse = Response<BoxedStream>;
+/// What a request carries: bytes, or a multipart form.
+#[derive(Clone, Debug)]
+pub enum RequestBody {
+    /// A serialized body; a request with no body sends `Bytes::new()`.
+    Bytes(Bytes),
+    /// A multipart form, encoded by the transport.
+    Multipart(MultipartForm),
+}
 
-/// A request with an empty body.
+impl From<Bytes> for RequestBody {
+    fn from(bytes: Bytes) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+impl From<MultipartForm> for RequestBody {
+    fn from(form: MultipartForm) -> Self {
+        Self::Multipart(form)
+    }
+}
+
+/// The empty body of a WebSocket handshake request. An HTTP request with no
+/// body sends `Bytes::new()`.
 #[derive(Debug, Clone, Copy)]
 pub struct NoBody;
 
@@ -186,13 +196,115 @@ impl From<NoBody> for Bytes {
     }
 }
 
-/// Reads `response`'s body as text, replacing invalid UTF-8.
-pub async fn text(response: Response<LazyBody<Vec<u8>>>) -> Result<String> {
-    let text = response.into_body().await?;
-    Ok(String::from(String::from_utf8_lossy(&text)))
+/// The most of a non-success reply's body its error keeps.
+pub const DEFAULT_ERROR_BODY_LIMIT: usize = 64 * 1024;
+
+/// Reads `body` to its end. A body of one chunk is returned uncopied.
+pub async fn read_all(mut body: BoxedStream) -> Result<Bytes> {
+    use futures::StreamExt;
+    let Some(first) = body.next().await.transpose()? else {
+        return Ok(Bytes::new());
+    };
+    let Some(second) = body.next().await.transpose()? else {
+        return Ok(first);
+    };
+    let mut all = [first, second].concat();
+    while let Some(chunk) = body.next().await {
+        all.extend_from_slice(&chunk?);
+    }
+    Ok(all.into())
 }
 
-/// An HTTP client Rig sends through: unary, multipart and streaming requests.
+/// The head of a body, read by [`read_bounded`].
+#[derive(Debug)]
+pub struct BoundedBody {
+    /// At most the limit's bytes, in order.
+    pub bytes: Bytes,
+    /// Whether the body held more than the limit.
+    pub truncated: bool,
+    /// The error that ended the read, after `bytes` arrived.
+    pub failure: Option<Error>,
+}
+
+/// The most empty chunks [`read_bounded`] accepts before it gives up on a
+/// body that never makes progress.
+const MAX_EMPTY_CHUNKS: usize = 4096;
+
+/// Reads at most `limit` bytes of `body`, and one more to learn whether it
+/// was longer. A read error ends the read and keeps the bytes before it, as
+/// does a body that sends more than 4096 empty chunks.
+pub async fn read_bounded(mut body: BoxedStream, limit: usize) -> BoundedBody {
+    use futures::StreamExt;
+    let mut bytes = Vec::new();
+    let mut failure = None;
+    let mut empty = 0;
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(chunk) if chunk.is_empty() => {
+                empty += 1;
+                if empty > MAX_EMPTY_CHUNKS {
+                    failure = Some(Error::transient("response body sent too many empty chunks"));
+                    break;
+                }
+            }
+            Ok(chunk) => {
+                let room = limit.saturating_add(1).saturating_sub(bytes.len());
+                bytes.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
+                if bytes.len() > limit {
+                    break;
+                }
+            }
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    let truncated = bytes.len() > limit;
+    bytes.truncate(limit);
+    BoundedBody {
+        bytes: bytes.into(),
+        truncated,
+        failure,
+    }
+}
+
+/// The error a non-success reply becomes: its status and headers, and at
+/// most the first [`DEFAULT_ERROR_BODY_LIMIT`] bytes of its body as UTF-8
+/// text (a leading BOM dropped, invalid bytes replaced), with a truncation
+/// marker when there was more. The bytes read before a read error are kept;
+/// with none, the error is the text. Every caller builds the error here, so
+/// the same reply gives the same error whichever transport carried it.
+pub async fn into_status_error(status: StatusCode, headers: HeaderMap, body: BoxedStream) -> Error {
+    let read = read_bounded(body, DEFAULT_ERROR_BODY_LIMIT).await;
+    let mut text = match read.failure {
+        Some(failure) if read.bytes.is_empty() => {
+            format!("failed to read error response body: {failure}")
+        }
+        _ => {
+            let bytes = read
+                .bytes
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(&read.bytes);
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    };
+    if read.truncated {
+        text.push_str("\n[Response body truncated after 64 KiB]");
+    }
+    Error::non_success_with_details(status, headers, text)
+}
+
+/// `response` when its status is a success, else its [`into_status_error`].
+pub async fn reject_non_success(response: Response<BoxedStream>) -> Result<Response<BoxedStream>> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let (parts, body) = response.into_parts();
+    Err(into_status_error(parts.status, parts.headers, body).await)
+}
+
+/// An HTTP client Rig sends through.
 ///
 /// `rig-reqwest`'s `ReqwestClient` is the bundled implementation; a provider
 /// configuration takes any implementation with `connect(client)`.
@@ -202,33 +314,13 @@ pub async fn text(response: Response<LazyBody<Vec<u8>>>) -> Result<String> {
     note = "use `rig_reqwest::ReqwestClient` (wrap a configured `reqwest::Client` with `ReqwestClient::from(client)`), erase a client with `DynHttpClient::new(client)`, or implement `HttpClientExt`; a provider configuration takes it with `.connect(client)`"
 )]
 pub trait HttpClientExt: WasmCompatSend + WasmCompatSync {
-    /// Sends a request and returns headers with a lazy body converted from bytes to `U`.
-    fn send<T, U>(
+    /// Sends `req` and returns the reply's head with its body's chunks.
+    /// Every status, a 4xx or 5xx included, is `Ok`: a caller rejects one
+    /// with [`reject_non_success`]. `Err` is a failure with no reply.
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes>,
-        T: WasmCompatSend,
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static;
-
-    /// Sends a multipart request and returns headers with a lazy body converted to `U`.
-    fn send_multipart<U>(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static;
-
-    /// Sends a request and returns headers with a stream of transport byte chunks.
-    fn send_streaming<T>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend;
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static;
 }
 
 #[cfg(test)]

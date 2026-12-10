@@ -34,11 +34,11 @@ pub use frame_tee::HttpFrameTee;
 
 use crate::responses_api::wire::{CodexEncoded, CodexRequestError, CodexResponses};
 use bytes::Bytes;
+use futures::StreamExt;
 use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderValue, Method};
-use rig_http::http_client::{
-    HttpClientExt, LazyBody, MultipartForm, Request, Response, Result, StreamingResponse,
-};
+use rig_core::wire::Mode;
+use rig_http::http_client::{BoxedStream, HttpClientExt, Request, RequestBody, Response, Result};
 use rig_http::wasm_compat::WasmCompatSend;
 
 /// An [`HttpClientExt`] that applies a Codex wire's settings to every request
@@ -110,53 +110,64 @@ impl<H> CodexHttpClient<H> {
 }
 
 impl<H: HttpClientExt> HttpClientExt for CodexHttpClient<H> {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes>,
-        T: WasmCompatSend,
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
-    {
-        let sending = self
-            .prepare(req)
-            .map(|request| self.inner.send::<Bytes, U>(request));
-        async move { sending?.await }
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static {
+        let mode = req.extensions().get::<Mode>().copied();
+        let (mut parts, body) = req.into_parts();
+        let prepared = match body {
+            RequestBody::Bytes(bytes) => self
+                .prepare(Request::from_parts(parts, bytes))
+                .map(|request| request.map(RequestBody::from)),
+            RequestBody::Multipart(form) => self
+                .wire
+                .stamp_headers(self.wire.codex_identity.as_ref(), &mut parts.headers)
+                .map(|()| Request::from_parts(parts, RequestBody::Multipart(form))),
+        };
+        let sending = prepared.map(|request| self.inner.send(request));
+        async move {
+            let response = sending?.await?;
+            if mode.is_none() || response.status().is_success() {
+                return Ok(response);
+            }
+            if mode == Some(Mode::Unary) {
+                let (parts, body) = response.into_parts();
+                let bytes = rig_http::http_client::read_all(body).await?;
+                return Err(rig_http::http_client::Error::non_success_with_details(
+                    parts.status,
+                    parts.headers,
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ));
+            }
+            Err(rejected_reply(response).await)
+        }
     }
+}
 
-    fn send_multipart<U>(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
-    {
-        let (mut parts, form) = req.into_parts();
-        let sending = self
-            .wire
-            .stamp_headers(self.wire.codex_identity.as_ref(), &mut parts.headers)
-            .map(|()| {
-                self.inner
-                    .send_multipart::<U>(Request::from_parts(parts, form))
-            });
-        async move { sending?.await }
-    }
+// Preserve the fork's existing rejected-reply budget for Codex.
+async fn rejected_reply(response: Response<BoxedStream>) -> rig_http::http_client::Error {
+    const REJECTED_BODY_LIMIT: usize = 1 << 20;
+    const REJECTED_CHUNK_LIMIT: usize = 4096;
 
-    fn send_streaming<T>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        let sending = self
-            .prepare(req)
-            .map(|request| self.inner.send_streaming::<Bytes>(request));
-        async move { sending?.await }
+    let (parts, mut body) = response.into_parts();
+    let mut bytes = Vec::new();
+    let mut chunks = 0;
+    while let Some(chunk) = body.next().await {
+        chunks += 1;
+        if let Ok(chunk) = chunk {
+            let room = REJECTED_BODY_LIMIT.saturating_sub(bytes.len());
+            bytes.extend_from_slice(chunk.get(..chunk.len().min(room)).unwrap_or_default());
+        }
+        if bytes.len() >= REJECTED_BODY_LIMIT || chunks >= REJECTED_CHUNK_LIMIT {
+            break;
+        }
     }
+    rig_http::http_client::Error::non_success_with_details(
+        parts.status,
+        parts.headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 #[cfg(test)]

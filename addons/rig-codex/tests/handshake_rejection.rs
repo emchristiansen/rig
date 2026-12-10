@@ -74,7 +74,7 @@ fn expect_refusal<T>(result: Result<T, ProviderError>, context: &str) -> Provide
 async fn connect(base_url: &str) -> Result<CodexWebSocketSession, ProviderError> {
     let wire = CodexResponses::new(Responses::new(
         OpenAIConfig::with_key(&chatgpt::DIALECT, "sk-invalid-key").with_base_url(base_url),
-        chatgpt::GPT_5_3_CODEX,
+        "gpt-5.3-codex",
     ))
     .expect("the ChatGPT dialect speaks the Codex contract")
     .with_caller_identity(

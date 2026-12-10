@@ -1,11 +1,9 @@
 //! The transcript's wrapped rows, kept per message. A frame re-renders and
 //! re-wraps only the messages that changed (a message's look also depends
-//! on the next message's results and its notices),
-//! re-wraps without re-rendering when the width changed (but for a reply
-//! with a table, which is fit to the width), and copies out
-//! only the rows on screen. Each message keeps where its items are (the
-//! message, its calls), so the view can scroll to one, select it and say
-//! which is at the top.
+//! on the next message's results and its notices), clears and re-renders on
+//! a width change, and copies out only the rows on screen. Each message
+//! keeps where its items are (the message, its calls), so the view can
+//! scroll to one, select it and say which is at the top.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -19,39 +17,40 @@ use ratatui::text::Line;
 use rig_core::completion::{AssistantContent, Message};
 use rig_core::conversation;
 use rig_core::error::ErrorReport;
-use rig_core::message::{CallId, ToolCall, ToolFunction, ToolName, ToolResult, UserContent};
-use rig_core::streaming::{PartKind, StreamEvent, parse_partial_arguments};
-use rig_core::tool::ToolResultContext;
+use rig_core::message::{AssistantMessage, ToolFunction, ToolName, ToolResult, UserContent};
 
-use super::markdown;
 use super::render::{Lights, light, lit};
 use super::renderers::{
-    AsideView, CallState, ChildCall, ContentBlock, ContentView, DecoratedMessage, EntryView,
-    LookLine, MessageView, Pass, Place, Renderers, Role, ToolCallView, plugin_name, result_style,
-    result_text, text_rows,
+    CallState, ChildCall, ContentRender, EntryRender, LookLine, Pass, Place, RenderContent,
+    Renderers, ToolRender, plugin_name, reasoning_lines, reply_lines, result_style, result_text,
+    text_rows, user_lines,
 };
 use super::theme::Theme;
 use super::view::{
-    DrawnRow, DrawnTranscript, Highlight, ItemRow, MarkIn, RowWrap, ShownNotice, TextMark,
-    TranscriptItem,
+    CallItem, DrawnRow, DrawnTranscript, Highlight, ItemRow, MarkIn, RowWrap, ShownNotice,
+    TextMark, TranscriptItem,
 };
 use super::wrap::wrap;
-use rig_core::conversation::{TurnEnd, attached_file};
+use rig_core::conversation::pairing::answered_by;
+use rig_core::conversation::{CallRef, ResultFacts, TurnEnd, attached_file, unattached};
 use rig_core::effect::{self, EffectId, EffectKind, EffectRecord};
-use rig_ecs::agent::{AgentId, NoticeLevel, Partial};
+use rig_ecs::agent::{AgentId, NoticeLevel};
+use rig_ecs::fork::ForkedFrom;
 use rig_ecs::prelude::{Aside, AsideId, Author, AuthorKind, MessageId};
 use rig_ecs::stage::{EffectRecorded, Outcome};
 use rig_ecs::tools::ToolRequest;
-use rig_ecs::turn::{ModelRequest, SentTo, StreamDelta};
+use rig_ecs::turn::{ModelRequest, SentTo};
 
 /// An item's rows (or lines) within a part.
 pub(crate) type Marks = Vec<(TranscriptItem, Range<usize>)>;
 
 /// What the view knows of the effects that settled, in this run and, once
-/// [`PastEffects`] brought them, before it: what each tool call published
-/// and how long it ran, by call id; and which calls each effect started,
-/// through any effect between, for [`ToolCallView::children`]. All of it
-/// comes from the kernel's effect records.
+/// [`PastEffects`] brought them, before it: how long each tool call ran,
+/// by its agent and [`CallRef`]; and which calls each effect started,
+/// through any effect between, for [`ToolRender::children`]. All of it
+/// comes from the kernel's effect records. What a call published comes
+/// from its result's entry ([`ShownEntry::facts`]), which the session
+/// keeps.
 #[derive(Resource, Default)]
 pub(crate) struct CallFacts {
     /// This run's effects, noted as they settle.
@@ -70,15 +69,16 @@ pub(crate) struct CallFacts {
     children: Mutex<HashMap<String, Arc<CallsUnder>>>,
 }
 
-/// The calls under each tool call that started any, by its call id.
-pub(crate) type CallsUnder = BTreeMap<CallId, Vec<ChildCall>>;
+/// The calls under each tool call that started any, by the call.
+pub(crate) type CallsUnder = BTreeMap<CallRef, Vec<ChildCall>>;
 
 impl CallFacts {
-    /// What `call` published and how long it ran, as far as known.
-    fn of(&self, call: &CallId) -> (Option<&ToolResultContext>, Option<Duration>) {
-        let facts = self.run.facts.get(call);
-        let facts = facts.or_else(|| self.past.facts.get(call));
-        facts.map_or((None, None), |(facts, took)| (facts.as_ref(), *took))
+    /// How long the call `at` of the agent with the id `agent` ran, as far
+    /// as known.
+    fn took(&self, agent: Option<&str>, at: CallRef) -> Option<Duration> {
+        let key = (Arc::from(agent?), at);
+        let mut known = [&self.run, &*self.past].into_iter();
+        known.find_map(|settled| settled.ran.get(&key).copied().flatten())
     }
 
     /// Notes the effect `record` settled in this run.
@@ -86,12 +86,6 @@ impl CallFacts {
         if self.run.note(record) {
             self.changed();
         }
-    }
-
-    /// Takes over the effects before this run; a later batch replaces it.
-    fn take_past(&mut self, past: Arc<Settled>) {
-        self.past = past;
-        self.changed();
     }
 
     /// Notes that the agent with the id `agent` is called `name`; whether
@@ -119,9 +113,22 @@ impl CallFacts {
     /// settled) say: each call after the one that started it, in the order
     /// they were made, through any effect between that is no call. What
     /// the settled effects say is worked out once per change; over it, the
-    /// tool calls a live effect is under, which change as it runs.
-    pub(crate) fn children(&self, live: &CallTree, agent: &str) -> ChildCalls {
+    /// tool calls a live effect is under, which change as it runs. Also
+    /// what the settled effects say of each agent it was forked from,
+    /// `forked_from`.
+    pub(crate) fn children(
+        &self,
+        live: &CallTree,
+        agent: &str,
+        forked_from: Option<&ForkedFrom>,
+    ) -> ChildCalls {
         let settled = self.settled_children(agent);
+        let inherited = forked_from.into_iter().flat_map(ForkedFrom::agents);
+        let inherited = inherited.map(|from| {
+            let children = self.settled_children(from);
+            (from.to_owned(), children)
+        });
+        let inherited = inherited.collect();
         let trees = [&self.past.calls, &self.run.calls, live];
         // Every live effect, and every effect it is under.
         let mut above = HashSet::new();
@@ -138,12 +145,16 @@ impl CallFacts {
             let starts_any = trees.iter().any(|tree| tree.children.contains_key(&parent));
             match tool_call(&trees, parent) {
                 Some((of, call)) if **of == *agent && starts_any && !live.contains_key(call) => {
-                    live.insert(call.clone(), self.below(&trees, parent));
+                    live.insert(*call, self.below(&trees, parent));
                 }
                 _ => {}
             }
         }
-        ChildCalls { settled, live }
+        ChildCalls {
+            settled,
+            live,
+            inherited,
+        }
     }
 
     /// What [`Self::children`] works out from the settled effects alone.
@@ -157,7 +168,7 @@ impl CallFacts {
         for parent in trees.iter().flat_map(|tree| tree.children.keys()) {
             match tool_call(&trees, *parent) {
                 Some((of, call)) if **of == *agent && !found.contains_key(call) => {
-                    found.insert(call.clone(), self.below(&trees, *parent));
+                    found.insert(*call, self.below(&trees, *parent));
                 }
                 _ => {}
             }
@@ -212,9 +223,9 @@ impl CallFacts {
     }
 }
 
-/// The agent (by id) and call id of the tool call effect `id` is, as the
+/// The agent (by id) and the call of the tool call effect `id` is, as the
 /// first of `trees` that knows says.
-fn tool_call<'a>(trees: &[&'a CallTree], id: EffectId) -> Option<&'a (Arc<str>, CallId)> {
+fn tool_call<'a>(trees: &[&'a CallTree], id: EffectId) -> Option<&'a (Arc<str>, CallRef)> {
     trees.iter().find_map(|tree| tree.tool_calls.get(&id))
 }
 
@@ -225,33 +236,39 @@ fn tool_call<'a>(trees: &[&'a CallTree], id: EffectId) -> Option<&'a (Arc<str>, 
 pub(crate) struct ChildCalls {
     settled: Arc<CallsUnder>,
     live: CallsUnder,
+    /// What the settled effects say of each agent the drawn one was
+    /// forked from, by its id.
+    inherited: Vec<(String, Arc<CallsUnder>)>,
 }
 
 impl ChildCalls {
-    /// The calls under the tool call `call`, if it started any.
-    pub(crate) fn get(&self, call: &CallId) -> Option<&Vec<ChildCall>> {
-        self.live.get(call).or_else(|| self.settled.get(call))
+    /// The calls under the tool call `at`, if it started any: the drawn
+    /// agent's own, or with `from`, those of the agent with that id it was
+    /// forked from.
+    pub(crate) fn get(&self, at: Option<CallRef>, from: Option<&str>) -> Option<&Vec<ChildCall>> {
+        let at = at?;
+        let Some(from) = from else {
+            return self.live.get(&at).or_else(|| self.settled.get(&at));
+        };
+        let inherited = self.inherited.iter().find(|(of, _)| of == from);
+        inherited.and_then(|(_, children)| children.get(&at))
     }
 }
 
-/// Effects that settled, as the view keeps them: what each tool call
-/// published and how long it ran, by call id, and which calls each
-/// effect started.
+/// Effects that settled, as the view keeps them: each tool call of a
+/// reply, by its agent's id and the call, with how long it ran when
+/// known; and which calls each effect started.
 #[derive(Clone, Default)]
 pub(crate) struct Settled {
-    facts: HashMap<CallId, (Option<ToolResultContext>, Option<Duration>)>,
+    ran: HashMap<(Arc<str>, CallRef), Option<Duration>>,
     calls: CallTree,
-    /// The tool calls of each model call's reply that no tool call's
-    /// record claimed yet, by the model call: how a record, which names a
-    /// call's tool and arguments but not its id, finds which call it is.
-    replies: HashMap<EffectId, Vec<ToolCall>>,
 }
 
 impl Settled {
     /// Notes the effect `record` settled: under the effect that started
     /// it, as a call or as an effect calls go through; and, for a tool
-    /// call, what it published and how long it ran. A record read twice
-    /// counts once: whether it is new.
+    /// call of a reply, how long it ran. A record read twice counts once:
+    /// whether it is new.
     fn note(&mut self, record: &EffectRecord) -> bool {
         if !self.calls.known.insert(record.id) {
             return false;
@@ -259,100 +276,53 @@ impl Settled {
         let outcome = record.reviewed.as_ref().unwrap_or(&record.outcome);
         let child = match &record.kind {
             EffectKind::Completion { .. } => {
-                let reply = match outcome {
-                    Ok(effect::Answered::Completion(reply)) => Some(reply),
-                    _ => None,
-                };
-                let calls = reply.into_iter().flat_map(|reply| &reply.choice);
-                let calls: Vec<ToolCall> = calls
-                    .filter_map(|content| match content {
-                        AssistantContent::ToolCall(call) => Some(call.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                if !calls.is_empty() {
-                    self.replies.insert(record.id, calls);
-                }
                 let model = record.key.as_str().strip_prefix("model:");
-                let (failed, answer) = answer(Some(outcome), false);
-                Some(ChildCall {
-                    depth: 0,
-                    call: None,
-                    name: model.unwrap_or("model").to_owned(),
-                    agent: None,
-                    state: CallState::Done,
-                    failed,
-                    answer,
-                })
+                Some((None, model.unwrap_or("model").to_owned(), false))
             }
             EffectKind::ToolCall { name: tool, args } => {
-                let call = self.claim(record, tool, args);
-                if let (Some(call), Some(agent)) = (&call, &record.scope) {
-                    self.calls.tool_call(record.id, agent, call.id.clone());
-                    let took = record.finished_ms.zip(record.started_ms);
-                    let took =
-                        took.map(|(end, start)| Duration::from_millis(end.saturating_sub(start)));
-                    self.facts
-                        .insert(call.id.clone(), (record.published.clone(), took));
+                if let (Some(at), Some(agent)) = (record.call, &record.scope) {
+                    self.calls.tool_call(record.id, agent, at);
+                    let took = record
+                        .finished_ms
+                        .zip(record.started_ms)
+                        .map(|(end, start)| Duration::from_millis(end.saturating_sub(start)));
+                    self.ran.insert((Arc::clone(agent), at), took);
                 }
-                let (failed, answer) = answer(Some(outcome), true);
-                Some(ChildCall {
-                    depth: 0,
-                    call,
-                    name: tool.clone(),
-                    agent: None,
-                    state: CallState::Done,
-                    failed,
-                    answer,
-                })
+                let args = serde_json::from_str(args).unwrap_or_default();
+                let call = ToolName::new(tool.as_str())
+                    .ok()
+                    .map(|name| ToolFunction::new(name, args));
+                Some((call, tool.clone(), true))
             }
             _ => None,
-        };
+        }
+        .map(|(call, name, is_tool)| {
+            let (failed, answer) = answer(Some(outcome), is_tool);
+            ChildCall {
+                depth: 0,
+                call,
+                name,
+                agent: None,
+                state: CallState::Done,
+                failed,
+                answer,
+            }
+        });
         let agent = record.scope.clone();
         self.calls.add(record.parent, record.id, child, agent);
         true
-    }
-
-    /// The call of its parent model call's reply a tool call's `record`
-    /// is: the first unclaimed one of that tool with these arguments, else
-    /// of that tool (a plugin may have changed the arguments); one made
-    /// from the record when its reply is not known, such as a call carried
-    /// over a restart.
-    fn claim(&mut self, record: &EffectRecord, tool: &str, args: &str) -> Option<ToolCall> {
-        let parent = record.parent;
-        let reply = parent.and_then(|parent| self.replies.get_mut(&parent));
-        if let Some(calls) = reply {
-            let named = |call: &ToolCall| call.function.name.as_str() == tool;
-            let same = calls
-                .iter()
-                .position(|call| named(call) && call.function.raw_arguments() == args);
-            let found = same.or_else(|| calls.iter().position(named));
-            let call = found.map(|at| calls.remove(at));
-            if calls.is_empty()
-                && let Some(parent) = parent
-            {
-                self.replies.remove(&parent);
-            }
-            if call.is_some() {
-                return call;
-            }
-        }
-        let name = ToolName::new(tool).ok()?;
-        let args = serde_json::from_str(args).unwrap_or_default();
-        let id = CallId::from_wire(format!("effect-{}", record.id));
-        Some(ToolCall::new(id, ToolFunction::new(name, args)))
     }
 }
 
 /// Effects by the effect that started them (its `parent`), each with its
 /// own effect id and, for a tool or model call, the call; the effect each
-/// one was started by; and each tool call's agent (by id) and call id, by
-/// its effect.
+/// one was started by; and each reply's tool call's agent (by id) and
+/// call, by its effect.
 #[derive(Clone, Default)]
 pub(crate) struct CallTree {
     children: HashMap<EffectId, Vec<Child>>,
     parents: HashMap<EffectId, EffectId>,
-    tool_calls: HashMap<EffectId, (Arc<str>, CallId)>,
+    tool_calls: HashMap<EffectId, (Arc<str>, CallRef)>,
     /// Every effect noted, so none is noted twice.
     known: HashSet<EffectId>,
 }
@@ -386,10 +356,10 @@ impl CallTree {
         }
     }
 
-    /// Notes that effect `id` is the tool call `call` of the agent with
-    /// the id `agent`.
-    pub(crate) fn tool_call(&mut self, id: EffectId, agent: &str, call: CallId) {
-        self.tool_calls.insert(id, (Arc::from(agent), call));
+    /// Notes that effect `id` is the tool call `at` of the agent with the
+    /// id `agent`.
+    pub(crate) fn tool_call(&mut self, id: EffectId, agent: &str, at: CallRef) {
+        self.tool_calls.insert(id, (Arc::from(agent), at));
     }
 }
 
@@ -414,7 +384,7 @@ pub(crate) fn answer(
 }
 
 /// A tool or model call not settled yet as one of
-/// [`ToolCallView::children`], standing as `state`, `depth` 0; `None` for
+/// [`ToolRender::children`], standing as `state`, `depth` 0; `None` for
 /// any other effect.
 pub(crate) fn live_call(
     (request, model, sent): (Option<&ToolRequest>, Option<&ModelRequest>, Option<&SentTo>),
@@ -431,7 +401,7 @@ pub(crate) fn live_call(
     let (failed, answer) = answer(outcome.map(|Outcome(outcome)| outcome), request.is_some());
     Some(ChildCall {
         depth: 0,
-        call: request.map(|request| request.call.clone()),
+        call: request.map(|request| request.call.function.clone()),
         name,
         agent: agent.map(|name| name.as_str().to_owned()),
         state,
@@ -441,11 +411,12 @@ pub(crate) fn live_call(
 }
 
 /// Effects that settled before this run, such as a resumed session's, for
-/// [`ToolCallView::children`] and each call's facts: read as the kernel's
-/// [`EffectRecorded`] records are. `rig_basics::telemetry` sends the session's
-/// effect log once it was restored. [`PastEffects::new`] does all the work
-/// per record, so make it where the records are read, off the main thread
-/// for a long log: the view only takes it over. A later one replaces it.
+/// [`ToolRender::children`] and each call's running time: read as the
+/// kernel's [`EffectRecorded`] records are. `rig_basics::telemetry` sends
+/// the session's effect log once it was restored. [`PastEffects::new`]
+/// does all the work per record, so make it where the records are read,
+/// off the main thread for a long log: the view only takes it over. A
+/// later one replaces it.
 #[derive(Message, Clone)]
 pub struct PastEffects(Arc<Settled>);
 
@@ -484,7 +455,8 @@ pub(crate) fn note_effects(
         return;
     }
     for PastEffects(settled) in past.read() {
-        facts.take_past(Arc::clone(settled));
+        facts.past = Arc::clone(settled);
+        facts.changed();
     }
     for EffectRecorded(record) in recorded.read() {
         facts.note(record);
@@ -506,85 +478,22 @@ pub(crate) fn note_agent_name(
     }
 }
 
-/// The tool calls a model call streams while its reply does ([`Partial`]
-/// requires it), in the order they opened: each with the JSON of its
-/// arguments so far, or finished (with none).
-#[derive(Component, Default)]
-pub(crate) struct StreamingCalls(Vec<(rig_core::streaming::Part, ToolCall, String)>);
-
-impl StreamingCalls {
-    /// The calls, in the order they opened, each with its arguments as far
-    /// as they came: read once per drawing, not per fragment.
-    pub(crate) fn calls(&self) -> impl Iterator<Item = ToolCall> {
-        self.0.iter().map(|(_, call, json)| {
-            let mut call = call.clone();
-            if !json.is_empty() {
-                call.function.arguments = parse_partial_arguments(json);
-            }
-            call
-        })
-    }
-}
-
-/// Follows the tool calls models stream: a call opens with its tool's
-/// name, its arguments grow, and it ends with the finished call.
-pub(crate) fn follow_streams(
-    mut deltas: MessageReader<StreamDelta>,
-    mut streams: Query<&mut StreamingCalls, With<Partial>>,
-) {
-    for delta in deltas.read() {
-        let Ok(mut calls) = streams.get_mut(delta.effect) else {
-            continue;
-        };
-        match &delta.event {
-            StreamEvent::Start {
-                part,
-                kind: PartKind::ToolCall,
-                name: Some(name),
-            } => {
-                let id = CallId::from_wire(format!("streaming-{}", part.index()));
-                let call = ToolCall::new(id, ToolFunction::new(name.clone(), Default::default()));
-                calls.0.push((*part, call, String::new()));
-            }
-            StreamEvent::Arguments { part, json } => {
-                if let Some((.., text)) = calls.0.iter_mut().find(|(at, ..)| at == part) {
-                    text.push_str(json);
-                }
-            }
-            StreamEvent::End {
-                part,
-                content: AssistantContent::ToolCall(done),
-            } => {
-                if let Some((_, call, text)) = calls.0.iter_mut().find(|(at, ..)| at == part) {
-                    *call = done.clone();
-                    text.clear();
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Forgets a model call's streaming calls once its reply is in the
-/// conversation, its [`Partial`] gone.
-pub(crate) fn forget_streams(gone: On<Remove<Partial>>, mut streams: Query<&mut StreamingCalls>) {
-    if let Ok(mut calls) = streams.get_mut(gone.entity) {
-        calls.0.clear();
-    }
-}
-
 /// What the messages' look depends on besides the messages.
 pub(crate) struct Look<'a> {
     /// The looks plugins added.
     pub(crate) renderers: &'a Renderers,
+    /// The id of the agent drawn, when it is one of this app's.
+    pub(crate) agent: Option<&'a str>,
+    /// The agents it was forked from, if it is a fork.
+    pub(crate) forked_from: Option<&'a ForkedFrom>,
     /// The state of each call of the running turn.
-    pub(crate) calls: &'a BTreeMap<CallId, CallState>,
+    pub(crate) calls: &'a BTreeMap<CallRef, CallState>,
     /// The output so far of each of its running calls that reports it.
-    pub(crate) outputs: &'a BTreeMap<CallId, String>,
+    pub(crate) outputs: &'a BTreeMap<CallRef, String>,
     /// The notices and notes drawn inside a message, by its index, each
     /// with the content item it goes before.
     pub(crate) inside: HashMap<usize, Vec<(usize, Inside<'a>)>>,
-    /// What settled calls published and how long they ran.
+    /// How long settled calls ran, and the calls they started.
     pub(crate) facts: &'a CallFacts,
     /// The transcript's colors.
     pub(crate) theme: &'a Theme,
@@ -598,13 +507,12 @@ pub(crate) struct Look<'a> {
 
 /// Where stops cut the turns of a conversation off, read from its turn
 /// records: the last entry of each stopped turn, which the stop is drawn
-/// under, and the calls each stop answered, with the reply asking for them,
-/// as call ids may repeat across turns. A turn that ended as stopped in its
-/// own course, with no last entry recorded, has none.
+/// under, and the calls each stop answered. A turn that ended as stopped
+/// in its own course, with no last entry recorded, has none.
 #[derive(Default, Hash)]
 pub(crate) struct Stops {
     at: BTreeSet<MessageId>,
-    calls: BTreeSet<(MessageId, CallId)>,
+    calls: BTreeSet<CallRef>,
 }
 
 impl Stops {
@@ -624,32 +532,11 @@ impl Stops {
             else {
                 continue;
             };
-            let Some(end) = entries.of_id(at) else {
+            if entries.of_id(at).is_none() {
                 continue;
-            };
-            stops.at.insert(at);
-            // The calls are the last reply's: the last one of the turn
-            // asking for any of them.
-            let start = entries.of_id(record.start).or_else(|| {
-                let start = conversation.start_of(record.start);
-                entries.of_live(start)
-            });
-            let turn = entries.entries.get(start.unwrap_or(end)..=end);
-            let asked = |entry: &&ShownEntry<'_>| match &**entry.message {
-                Message::Assistant(reply) => {
-                    reply.tool_calls().any(|call| calls.contains(&call.id))
-                }
-                _ => false,
-            };
-            let Some(reply) = turn.into_iter().flatten().rev().find(asked) else {
-                continue;
-            };
-            if let (Message::Assistant(message), Some(id)) = (&**reply.message, reply.id) {
-                let answered = message.tool_calls().filter(|call| calls.contains(&call.id));
-                stops
-                    .calls
-                    .extend(answered.map(|call| (id, call.id.clone())));
             }
+            stops.at.insert(at);
+            stops.calls.extend(calls);
         }
         stops
     }
@@ -659,9 +546,9 @@ impl Stops {
         id.is_some_and(|id| self.at.contains(&id))
     }
 
-    /// Whether a stop answered the call `call` of the reply `id`.
-    fn answered(&self, id: Option<MessageId>, call: &CallId) -> bool {
-        id.is_some_and(|id| self.calls.contains(&(id, call.clone())))
+    /// Whether a stop answered the call `at`.
+    fn answered(&self, at: Option<CallRef>) -> bool {
+        at.is_some_and(|at| self.calls.contains(&at))
     }
 }
 
@@ -690,22 +577,13 @@ impl ShownAside<'_> {
         TranscriptItem::Aside(self.id)
     }
 
-    /// The aside as a render system sees it, in `theme`'s colors.
-    pub(crate) fn view(&self, theme: Theme) -> AsideView<'_> {
-        AsideView {
-            id: self.id,
-            aside: self.aside,
-            theme,
-        }
-    }
-
     /// Its lines in `theme`'s colors; none for a kind nothing draws.
     pub(crate) fn lines(&self, renderers: &Renderers, theme: &Theme) -> Vec<LookLine> {
-        renderers.aside(&self.view(*theme)).unwrap_or_default()
+        renderers.aside(self.id, self.aside, *theme)
     }
 }
 
-impl Look<'_> {
+impl<'a> Look<'a> {
     /// The marks in `text`, each with the span it draws.
     pub(crate) fn marks_in(&self, text: MarkIn) -> Vec<(usize, ratatui::text::Span<'static>)> {
         let marks = self.marks.iter().filter(|mark| mark.r#in == text);
@@ -725,7 +603,7 @@ impl Look<'_> {
             match inside {
                 Inside::Notice(at, notice) => {
                     at.hash(hasher);
-                    level_code(notice.level).hash(hasher);
+                    notice.level.hash(hasher);
                     notice.text.hash(hasher);
                 }
                 Inside::Aside(shown) => {
@@ -739,19 +617,22 @@ impl Look<'_> {
         }
     }
 
-    /// Where the call `call` of the reply `id` stands: stopped when a stop
-    /// answered it, else as its effect says while it has one, else done
-    /// once it has `result`.
-    fn state(
-        &self,
-        id: Option<MessageId>,
-        call: &CallId,
-        result: Option<&ToolResult>,
-    ) -> CallState {
-        if self.stops.answered(id, call) {
+    /// The id of the agent the drawn one was forked from whose effect
+    /// records say how the call `at` ran, its running time and the calls
+    /// it started: the one that made its reply, for a call the fork took
+    /// over ([`ForkedFrom::made_by`]). `None` for the drawn agent's own.
+    fn forked_call(&self, at: CallRef) -> Option<&'a str> {
+        self.forked_from?.made_by(at.reply)
+    }
+
+    /// Where the call `at` stands: stopped when a stop answered it, else
+    /// as its effect says while it has one, else done once it has
+    /// `result`.
+    fn state(&self, at: Option<CallRef>, result: Option<&ToolResult>) -> CallState {
+        if self.stops.answered(at) {
             return CallState::Stopped;
         }
-        match self.calls.get(call) {
+        match at.and_then(|at| self.calls.get(&at)) {
             Some(state) => state.clone(),
             None if result.is_some() => CallState::Done,
             None => CallState::Running(None),
@@ -771,23 +652,21 @@ impl Look<'_> {
         marks
             .filter(|mark| matches!(mark.r#in, MarkIn::Message { id: of, .. } if Some(of) == id))
             .for_each(|mark| mark.hash(hasher));
-        if let Message::Assistant(assistant) = message {
-            for item in assistant.content.iter() {
-                if let AssistantContent::ToolCall(call) = item {
-                    self.stops.answered(id, &call.id).hash(hasher);
-                    self.calls.get(&call.id).hash(hasher);
-                    self.outputs.get(&call.id).hash(hasher);
-                    // Its facts come with its running time.
-                    self.facts.of(&call.id).1.hash(hasher);
-                    hash_children(self.children.get(&call.id), hasher);
-                }
+        if let (Message::Assistant(assistant), Some(id)) = (message, id) {
+            for (at, _) in CallRef::calls(id, assistant) {
+                self.stops.answered(Some(at)).hash(hasher);
+                self.calls.get(&at).hash(hasher);
+                self.outputs.get(&at).hash(hasher);
+                let from = self.forked_call(at);
+                self.facts.took(from.or(self.agent), at).hash(hasher);
+                hash_children(self.children.get(Some(at), from), hasher);
             }
         }
         hasher.finish()
     }
 
-    /// A hash of all of it but the render systems, whose changes
-    /// [`Transcript::clear`] handles.
+    /// A hash of all of it but the render systems and the theme, whose
+    /// changes [`Transcript::clear`] handles.
     fn digest(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         let mut indices: Vec<&usize> = self.inside.keys().collect();
@@ -800,8 +679,7 @@ impl Look<'_> {
         self.outputs.hash(&mut hasher);
         self.marks.hash(&mut hasher);
         self.stops.hash(&mut hasher);
-        self.theme.hash(&mut hasher);
-        // The settled calls' facts and children change only with it.
+        // The settled calls' running times and children change only with it.
         self.facts.changes.hash(&mut hasher);
         for (call, children) in &self.children.live {
             call.hash(&mut hasher);
@@ -816,16 +694,9 @@ fn hash_children(children: Option<&Vec<ChildCall>>, hasher: &mut DefaultHasher) 
     for child in children.into_iter().flatten() {
         (child.depth, &child.name, &child.agent, &child.state).hash(hasher);
         (child.failed, &child.answer).hash(hasher);
-        child.call.as_ref().map(|call| &call.id).hash(hasher);
-    }
-}
-
-/// A number for each notice level.
-fn level_code(level: NoticeLevel) -> u8 {
-    match level {
-        NoticeLevel::Info => 0,
-        NoticeLevel::Warn => 1,
-        NoticeLevel::Error => 2,
+        let call = child.call.as_ref();
+        call.map(|call| (&call.name, call.raw_arguments()))
+            .hash(hasher);
     }
 }
 
@@ -845,6 +716,9 @@ pub(crate) struct ShownEntry<'a> {
     pub(crate) message: &'a Arc<Message>,
     pub(crate) id: Option<MessageId>,
     pub(crate) author: Option<&'a Author>,
+    /// What the calls its results answer published: all a call's row
+    /// draws of its facts, live and after a resume alike.
+    pub(crate) facts: &'a ResultFacts,
     /// Whether it is the note rig puts after a request the user stopped.
     pub(crate) stop: bool,
     /// Whether it is archived: drawn, but no item to select, rewind to or
@@ -884,6 +758,7 @@ impl<'a> ShownEntries<'a> {
                 message,
                 id: Some(entry.id),
                 author: entry.author,
+                facts: entry.facts,
                 stop: entry.is_stop_marker(),
                 archived: false,
                 stands_for,
@@ -919,6 +794,7 @@ impl<'a> ShownEntries<'a> {
                 message: &entry.message,
                 id: entry.id,
                 author: entry.author.as_ref(),
+                facts: &entry.facts,
                 stop,
                 archived: true,
                 stands_for: below,
@@ -959,14 +835,11 @@ impl<'a> ShownEntries<'a> {
 struct Cached {
     /// The message as it was laid out.
     message: Arc<Message>,
+    /// Its facts then, which the calls of the message before it draw.
+    facts: ResultFacts,
     /// [`Look::hash_message`] of it then.
     look: u64,
-    lines: Vec<LookLine>,
-    line_marks: Marks,
     wrapped: Wrapped,
-    /// Whether its lines depend on the width, as a reply's table does, so
-    /// a new width renders it again rather than only wrapping it.
-    fitted: bool,
 }
 
 impl Cached {
@@ -980,17 +853,16 @@ impl Cached {
     ) -> Option<Self> {
         let entry = entries.get(index)?;
         let message = entry.message;
-        let neighbour = |at: Option<usize>| Some(&**entries.get(at?)?.message);
-        let (previous, next) = (neighbour(index.checked_sub(1)), neighbour(Some(index + 1)));
+        let previous = index.checked_sub(1).and_then(|at| entries.get(at));
+        let previous = previous.map(|previous| &**previous.message);
+        let next = entries.get(index + 1);
         let (lines, line_marks) = message_lines((entry, index), (previous, next), (look, usable));
         let wrapped = wrap_marked(&lines, &line_marks, usable);
         Some(Self {
             message: message.clone(),
+            facts: entry.facts.clone(),
             look: look_hash,
-            lines,
-            line_marks,
             wrapped,
-            fitted: fitted(message),
         })
     }
 }
@@ -1010,6 +882,40 @@ pub(crate) struct Wrapped {
 }
 
 impl Wrapped {
+    fn logical_rows(&self, row: usize) -> Range<usize> {
+        let continues = |row| self.continues.get(row).is_some_and(Option::is_some);
+        let mut start = row;
+        while start > 0 && continues(start) {
+            start -= 1;
+        }
+        let mut end = row + 1;
+        while continues(end) {
+            end += 1;
+        }
+        start..end
+    }
+
+    fn blank(&self, rows: &Range<usize>) -> bool {
+        self.rows
+            .get(rows.clone())
+            .into_iter()
+            .flatten()
+            .flat_map(|row| &row.spans)
+            .all(|span| span.content.trim().is_empty())
+    }
+
+    fn list_start(&self, row: usize) -> bool {
+        let Some(row) = self.rows.get(row) else {
+            return false;
+        };
+        let text = row.to_string();
+        let text = text.trim_start();
+        text.starts_with("• ")
+            || text.split_once(". ").is_some_and(|(number, _)| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    }
+
     /// Rows `range` as drawn: those of a line with code wrapped again from
     /// the line colored, which wraps to the same rows, their text the same.
     fn drawn(&self, range: Range<usize>) -> Vec<Line<'static>> {
@@ -1033,11 +939,11 @@ impl Wrapped {
     }
 }
 
-/// The wrapped rows of the shown agent's messages.
+/// The wrapped rows of the shown agent's messages, for one agent, width,
+/// theme and set of render systems: its owner [clears](Self::clear) it when
+/// any of them changes.
 #[derive(Default)]
 pub(crate) struct Transcript {
-    agent: Option<Entity>,
-    width: u16,
     /// The [`Look::digest`] the rows were made with.
     look: u64,
     messages: Vec<Cached>,
@@ -1077,14 +983,12 @@ pub(crate) struct Visible {
 }
 
 impl Transcript {
-    /// Brings the rows up to date with `entries`, those `agent`'s
+    /// Brings the rows up to date with `entries`, those its agent's
     /// transcript draws, and `look` at `width`.
     /// `changed` says whether the entries may have changed since the last
-    /// call; when neither they nor the look did, only a new agent or width
-    /// costs anything.
+    /// call; when neither they nor the look did, it costs nothing.
     pub(crate) fn update(
         &mut self,
-        agent: Entity,
         entries: &ShownEntries<'_>,
         changed: bool,
         look: &Look<'_>,
@@ -1095,21 +999,9 @@ impl Transcript {
             self.finish(entries, look, usable);
             return;
         }
-        if self.agent != Some(agent) {
-            self.agent = Some(agent);
-            self.messages.clear();
-        }
-        let resized = self.width != width;
-        if resized {
-            self.width = width;
-            for cached in &mut self.messages {
-                cached.wrapped = wrap_marked(&cached.lines, &cached.line_marks, usable);
-            }
-        }
-        let refit = resized && self.messages.iter().any(|cached| cached.fitted);
         let digest = look.digest();
         let looks_alike = std::mem::replace(&mut self.look, digest) == digest;
-        if !changed && !refit && looks_alike && self.messages.len() == entries.len() {
+        if !changed && looks_alike && self.messages.len() == entries.len() {
             return;
         }
         // A message's look depends on it and its neighbours, so each is
@@ -1117,7 +1009,9 @@ impl Transcript {
         // replaced; a message past either end matches only another.
         let same: Vec<bool> = (0..=entries.len())
             .map(|at| match (self.messages.get(at), entries.get(at)) {
-                (Some(cached), Some(entry)) => Arc::ptr_eq(&cached.message, entry.message),
+                (Some(cached), Some(entry)) => {
+                    Arc::ptr_eq(&cached.message, entry.message) && cached.facts == *entry.facts
+                }
                 (cached, entry) => cached.is_none() && entry.is_none(),
             })
             .collect();
@@ -1127,7 +1021,7 @@ impl Transcript {
             if self
                 .messages
                 .get(index)
-                .is_some_and(|cached| cached.look == look_hash && !(resized && cached.fitted))
+                .is_some_and(|cached| cached.look == look_hash)
                 && (index.saturating_sub(1)..=index + 1).all(|at| same.get(at) == Some(&true))
             {
                 continue;
@@ -1146,7 +1040,7 @@ impl Transcript {
     /// changed, from their outputs; the rest stand as the collecting pass
     /// left them.
     fn finish(&mut self, entries: &ShownEntries<'_>, look: &Look<'_>, usable: usize) {
-        for &index in look.renderers.messages.borrow().iter() {
+        for &index in &look.renderers.messages {
             let Some(slot) = self.messages.get_mut(index) else {
                 continue;
             };
@@ -1157,7 +1051,8 @@ impl Transcript {
         }
     }
 
-    /// Drops every cached row, after the renderers changed.
+    /// Drops every cached row, after the agent, the width, the theme or the
+    /// renderers changed.
     pub(crate) fn clear(&mut self) {
         self.messages.clear();
     }
@@ -1172,18 +1067,12 @@ impl Transcript {
 
     /// A part's rows.
     fn rows<'a>(&'a self, part: &'a Part) -> &'a [Line<'static>] {
-        let wrapped = self.wrapped(part);
-        wrapped
-            .map(|wrapped| wrapped.rows.as_slice())
-            .unwrap_or_default()
+        self.wrapped(part).map_or(&[], |w| w.rows.as_slice())
     }
 
     /// Where a part's items are in its rows.
     fn marks<'a>(&'a self, part: &'a Part) -> &'a [(TranscriptItem, Range<usize>)] {
-        let wrapped = self.wrapped(part);
-        wrapped
-            .map(|wrapped| wrapped.marks.as_slice())
-            .unwrap_or_default()
+        self.wrapped(part).map_or(&[], |w| w.marks.as_slice())
     }
 
     /// Every item's rows in the whole transcript `parts` make, top to
@@ -1196,15 +1085,15 @@ impl Transcript {
         parts.iter().flat_map(move |part| {
             let at = start;
             start += self.rows(part).len();
-            let marks = self.marks(part).iter();
-            marks.map(move |(item, rows)| (item, rows.start + at..rows.end + at))
+            self.marks(part)
+                .iter()
+                .map(move |(item, rows)| (item, rows.start + at..rows.end + at))
         })
     }
 
     /// The rows of `item` in the transcript `parts` make.
     pub(crate) fn rows_of(&self, parts: &[Part], item: &TranscriptItem) -> Option<Range<usize>> {
-        let mut marks = self.marks_in(parts);
-        marks
+        self.marks_in(parts)
             .find(|(marked, _)| *marked == item)
             .map(|(_, rows)| rows)
     }
@@ -1222,20 +1111,40 @@ impl Transcript {
     ) -> Visible {
         let counts: Vec<usize> = parts.iter().map(|part| self.rows(part).len()).collect();
         let lights = self.lights(parts, highlights);
-        scroll.find(|item| self.rows_of(parts, item));
-        let (mut top, mut below) = scroll.place(&counts, height, width);
-        if let Some((item, to)) = scroll.jump.take() {
-            let row = self.rows_of(parts, &item).map(|rows| {
-                let lit = match to {
-                    ItemRow::Lit(n) => self.lit_row(parts, &rows, &lights, n),
-                    ItemRow::Top(_) | ItemRow::Reveal => None,
-                };
-                lit.unwrap_or(rows.start)
+        let jump = scroll.jump.take();
+        let top_at = match &jump {
+            Some((item, ItemRow::Top(line))) => self.rows_of(parts, item).map(|rows| {
+                let last = rows.end.saturating_sub(1).max(rows.start);
+                (rows.start + line).min(last)
+            }),
+            Some((_, ItemRow::Reveal | ItemRow::Lit(_))) | None => None,
+        };
+        // A view held at a row of an item stays on it when rows above it
+        // come or go, at its place in the item once a resize wrapped it
+        // again; a row of no item, or of one left with no rows, is held
+        // where it is.
+        let held_at = scroll.held.as_ref().and_then(|held| {
+            let (item, row, of) = held.item.as_ref()?;
+            let rows = self.rows_of(parts, item).filter(|rows| !rows.is_empty())?;
+            let row = match held.width == width {
+                true => *row,
+                false => row.saturating_mul(rows.len()) / (*of).max(1),
+            };
+            Some(
+                rows.start
+                    .saturating_add(row)
+                    .min(rows.end.saturating_sub(1)),
+            )
+        });
+        let (mut top, mut below) = scroll.place(&counts, height, width, (top_at, held_at));
+        if let Some((item, to @ (ItemRow::Reveal | ItemRow::Lit(_)))) = jump {
+            let row = self.rows_of(parts, &item).map(|rows| match to {
+                ItemRow::Lit(n) => self.lit_row(parts, &rows, &lights, n).unwrap_or(rows.start),
+                ItemRow::Reveal | ItemRow::Top(_) => rows.start,
             });
             let shown = top..top + below.text_rows(height);
             if let Some(row) = row.filter(|row| !shown.contains(row)) {
-                scroll.at = Some(row);
-                (top, below) = scroll.place(&counts, height, width);
+                (top, below) = scroll.place(&counts, height, width, (Some(row), None));
             }
         }
         let rows = below.text_rows(height);
@@ -1257,13 +1166,18 @@ impl Transcript {
             // The innermost item there: the one that starts last.
             let holding = self.marks_in(parts).filter(|(_, rows)| rows.contains(&top));
             let item = holding.max_by_key(|(_, rows)| rows.start);
-            item.map(|(item, rows)| (item.clone(), top - rows.start))
+            item.map(|(item, rows)| (item.clone(), top - rows.start, rows.len()))
         });
+        let at_top = at_top.flatten();
+        if let Some(held) = &mut scroll.held {
+            held.item = at_top.clone();
+        }
+        let at_top = at_top.map(|(item, row, _)| (item, row));
         Visible {
             rows: shown,
             below,
             first: top,
-            top: at_top.flatten(),
+            top: at_top,
         }
     }
 
@@ -1277,8 +1191,10 @@ impl Transcript {
         highlights: &[Highlight],
         on_screen: Range<usize>,
     ) -> DrawnTranscript {
-        let items = self.marks_in(parts);
-        let items = items.map(|(item, rows)| (item.clone(), rows)).collect();
+        let items = self
+            .marks_in(parts)
+            .map(|(item, rows)| (item.clone(), rows))
+            .collect();
         let lights = self.lights(parts, highlights);
         let counts = if lights.any() {
             lit(self.joined(parts), 0, &lights)
@@ -1286,12 +1202,15 @@ impl Transcript {
             Vec::new()
         };
         let mut counts = counts.into_iter().map(|row| row.matches);
-        let rows = self.joined(parts).map(|(row, continues)| DrawnRow {
-            text: row.to_string(),
-            continues: continues.cloned(),
-            lit: counts.next().unwrap_or_default(),
-        });
-        DrawnTranscript::new(agent, rows.collect(), items, on_screen)
+        let rows = self
+            .joined(parts)
+            .map(|(row, continues)| DrawnRow {
+                text: row.to_string(),
+                continues: continues.cloned(),
+                lit: counts.next().unwrap_or_default(),
+            })
+            .collect();
+        DrawnTranscript::new(agent, rows, items, on_screen)
     }
 
     /// `highlights`, with where in `parts` their spans are.
@@ -1353,14 +1272,78 @@ impl Transcript {
         None
     }
 
+    /// The wrapped part containing a row, its offset, and the local row.
+    fn part_at<'a>(&'a self, parts: &'a [Part], row: usize) -> Option<(&'a Wrapped, usize, usize)> {
+        let mut start = 0;
+        for wrapped in parts.iter().filter_map(|part| self.wrapped(part)) {
+            let local = row - start;
+            if local < wrapped.rows.len() {
+                return Some((wrapped, start, local));
+            }
+            start += wrapped.rows.len();
+        }
+        None
+    }
+
+    pub(crate) fn logical_rows(&self, parts: &[Part], row: usize) -> Option<Range<usize>> {
+        let (part, start, local) = self.part_at(parts, row)?;
+        let line = part.logical_rows(local);
+        Some(start + line.start..start + line.end)
+    }
+
+    /// The nonblank block at `row`, without crossing the innermost item.
+    pub(crate) fn block_rows(&self, parts: &[Part], row: usize) -> Option<Range<usize>> {
+        let (part, start, local) = self.part_at(parts, row)?;
+        let line = part.logical_rows(local);
+        if part.blank(&line) {
+            return None;
+        }
+        let Some((_, item)) = part
+            .marks
+            .iter()
+            .rev()
+            .filter(|(_, rows)| rows.contains(&local))
+            .min_by_key(|(_, rows)| rows.len())
+        else {
+            return Some(start + line.start..start + line.end);
+        };
+        let mut block = line;
+        while block.start > item.start && !part.list_start(block.start) {
+            let before = part.logical_rows(block.start - 1);
+            if before.start < item.start || part.blank(&before) {
+                break;
+            }
+            block.start = before.start;
+        }
+        while block.end < item.end && block.end < part.rows.len() && !part.list_start(block.end) {
+            let after = part.logical_rows(block.end);
+            if after.end > item.end || part.blank(&after) {
+                break;
+            }
+            block.end = after.end;
+        }
+        Some(start + block.start..start + block.end)
+    }
+
+    /// Borrows the requested range of wrapped rows.
+    pub(crate) fn rows_in<'a>(
+        &'a self,
+        parts: &'a [Part],
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (&'a Line<'static>, Option<&'a RowWrap>)> + 'a {
+        self.joined(parts).skip(range.start).take(range.len())
+    }
+
     /// Every row of `parts`, with how it continues the row before it.
     fn joined<'a>(
         &'a self,
         parts: &'a [Part],
     ) -> impl Iterator<Item = (&'a Line<'static>, Option<&'a RowWrap>)> + 'a {
-        let wrapped = parts.iter().filter_map(|part| self.wrapped(part));
-        let rows = wrapped.flat_map(|wrapped| wrapped.rows.iter().zip(&wrapped.continues));
-        rows.map(|(row, continues)| (row, continues.as_ref()))
+        parts
+            .iter()
+            .filter_map(|part| self.wrapped(part))
+            .flat_map(|w| w.rows.iter().zip(&w.continues))
+            .map(|(row, continues)| (row, continues.as_ref()))
     }
 
     /// Rows `range` of `part`, which starts at row `start` of the
@@ -1379,15 +1362,11 @@ impl Transcript {
         if !lights.any() {
             return wrapped.drawn(range);
         }
-        let continues = |row: usize| wrapped.continues.get(row).is_some_and(Option::is_some);
-        let mut first = range.start;
-        while first > 0 && continues(first) {
-            first -= 1;
+        if range.is_empty() {
+            return Vec::new();
         }
-        let mut end = range.end;
-        while continues(end) {
-            end += 1;
-        }
+        let first = wrapped.logical_rows(range.start).start;
+        let end = wrapped.logical_rows(range.end - 1).end;
         let rows = wrapped.drawn(first..end);
         let joints = wrapped.continues.get(first..end).unwrap_or_default();
         let lit = light(&rows, joints, start + first, lights);
@@ -1444,8 +1423,6 @@ pub(crate) struct Scroll {
     moved: isize,
     /// An item to go to at the next frame, and which row of it.
     jump: Option<(TranscriptItem, ItemRow)>,
-    /// The row to put at the top at the next frame, where a jump found it.
-    at: Option<usize>,
 }
 
 /// The top row of a view scrolled up.
@@ -1462,6 +1439,10 @@ struct Held {
     total: usize,
     /// Whether rows arrived below since the view was held.
     grew: bool,
+    /// The innermost item it is in, its row there and that item's rows, to
+    /// find it again when rows above it come or go; `None` in rows of no
+    /// item.
+    item: Option<(TranscriptItem, usize, usize)>,
 }
 
 /// What is below a view scrolled up.
@@ -1513,33 +1494,35 @@ impl Scroll {
         self.jump = Some((item, row));
     }
 
-    /// Finds the row a jump to put a row of an item at the top goes to,
-    /// by the item's rows: the item's first row and the row asked for, within
-    /// the item. An item not there leaves the view where it is.
-    fn find(&mut self, rows_of: impl Fn(&TranscriptItem) -> Option<Range<usize>>) {
-        if let Some((item, ItemRow::Top(line))) = &self.jump {
-            self.at = rows_of(item).map(|rows| {
-                let last = rows.end.saturating_sub(1).max(rows.start);
-                (rows.start + line).min(last)
-            });
-            self.jump = None;
-        }
-    }
-
     /// The top row of a view `height` rows high over parts of `counts`
-    /// rows at `width`, after the keys' moves or a jump; holds it while it
-    /// is above the bottom.
-    fn place(&mut self, counts: &[usize], height: usize, width: u16) -> (usize, Below) {
+    /// rows at `width`, after the keys' moves or a jump to `at`; holds it
+    /// while it is above the bottom. `held_at` is where the row held is
+    /// now, when it is a row of an item still there; else it is held at its
+    /// index, or after a resize at its place in its part.
+    fn place(
+        &mut self,
+        counts: &[usize],
+        height: usize,
+        width: u16,
+        (at, held_at): (Option<usize>, Option<usize>),
+    ) -> (usize, Below) {
         let total: usize = counts.iter().sum();
         let bottom = total.saturating_sub(height);
         let moved = std::mem::take(&mut self.moved);
-        let (top, grew) = match (self.at.take(), &self.held) {
-            (Some(at), _) => (at, false),
-            (None, None) => (bottom, false),
-            (None, Some(held)) if held.width == width => {
-                (held.top, held.grew || total > held.total)
+        let (top, grew) = match (at, &self.held, held_at) {
+            (Some(at), ..) => (at, false),
+            (None, None, _) => (bottom, false),
+            (None, Some(held), _) if held.width == width => {
+                let top = held_at.unwrap_or(held.top);
+                // Rows that came above it are not new output below it.
+                let below = |total: usize, top: usize| total.saturating_sub(top);
+                (
+                    top,
+                    held.grew || below(total, top) > below(held.total, held.top),
+                )
             }
-            (None, Some(held)) => {
+            (None, Some(held), Some(top)) => (top, held.grew),
+            (None, Some(held), None) => {
                 let start: usize = counts.iter().take(held.part).sum();
                 let rows = counts.get(held.part).copied().unwrap_or(0);
                 let row = (held.row * rows / held.rows.max(1)).min(rows.saturating_sub(1));
@@ -1567,32 +1550,21 @@ impl Scroll {
             width,
             total,
             grew,
+            item: None,
         });
         (top, if grew { Below::New } else { Below::More })
     }
 }
 
-/// The tool results a message carries.
-fn tool_results(message: Option<&Message>) -> impl Iterator<Item = &ToolResult> {
-    let content = match message {
-        Some(Message::User { content }) => Some(content.iter()),
-        _ => None,
-    };
-    content.into_iter().flatten().filter_map(|item| match item {
-        UserContent::ToolResult(result) => Some(result),
-        _ => None,
-    })
-}
-
-/// Whether `message` is a reply holding the call `result` answers.
-fn answers(message: Option<&Message>, result: &ToolResult) -> bool {
-    match message {
-        Some(Message::Assistant(assistant)) => assistant
-            .content
-            .iter()
-            .any(|item| matches!(item, AssistantContent::ToolCall(call) if call.id == result.call)),
-        _ => false,
-    }
+/// The result of each call of `reply` among those of `results`, in call
+/// order ([`answered_by`]).
+fn answers<'a>(
+    reply: &AssistantMessage,
+    results: Option<&'a Message>,
+) -> Vec<Option<&'a ToolResult>> {
+    let calls = reply.tool_calls().map(|call| &call.id);
+    let results = results.into_iter().flat_map(Message::results);
+    answered_by(calls, results.map(|result| (&result.call, result)))
 }
 
 /// Draws `entry`, the `at`-th of those shown, with the notices and notes
@@ -1603,7 +1575,7 @@ fn answers(message: Option<&Message>, result: &ToolResult) -> bool {
 /// calls.
 fn message_lines(
     (entry, at): (&ShownEntry<'_>, usize),
-    (previous, next): (Option<&Message>, Option<&Message>),
+    (previous, next): (Option<&Message>, Option<&ShownEntry<'_>>),
     (look, width): (&Look<'_>, usize),
 ) -> (Vec<LookLine>, Marks) {
     let mut lines = Vec::new();
@@ -1637,6 +1609,11 @@ fn message_lines(
     match message {
         Message::System { .. } => {}
         Message::User { content } => {
+            let drawn = match previous {
+                Some(Message::Assistant(reply)) => answers(reply, Some(message)),
+                _ => Vec::new(),
+            };
+            let drawn: Vec<&ToolResult> = drawn.into_iter().flatten().collect();
             for (item_at, item) in content.iter().enumerate() {
                 look.renderers.at(Place::Message {
                     index: at,
@@ -1655,7 +1632,8 @@ fn message_lines(
                             ));
                             continue;
                         }
-                        if note {
+                        // An unattached note is the model's copy of a notice the user saw.
+                        if note || unattached(&text.text).is_some() {
                             continue;
                         }
                         lines.push(LookLine::default());
@@ -1677,30 +1655,19 @@ fn message_lines(
                                 text_rows(&text.text, Style::new().dim()),
                                 look.theme.tool,
                             )),
-                            None => lines.extend(on_band(
-                                MessageView {
-                                    role: Role::User,
-                                    message: id,
-                                    block: item_at,
-                                    text: &text.text,
-                                    marks: &[],
-                                    width,
-                                    theme: *look.theme,
-                                }
-                                .default_lines(),
-                                look.theme.user,
-                            )),
+                            None => lines.extend(on_band(user_lines(&text.text), look.theme.user)),
                         }
                     }
                     // Drawn under its call already.
-                    UserContent::ToolResult(result) if answers(previous, result) => {}
+                    UserContent::ToolResult(result)
+                        if drawn.iter().any(|drawn| std::ptr::eq(*drawn, result)) => {}
                     UserContent::ToolResult(result) => {
                         let style = result_style(result.is_error);
                         let rows = text_rows(&result_text(result), style);
                         lines.extend(on_band(rows, look.theme.tool));
                     }
                     other => {
-                        if let Some(block) = ContentBlock::of_user(other) {
+                        if let Some(block) = RenderContent::of_user(other) {
                             let view = (id, item_at, block, false);
                             content_lines(view, look, (&mut lines, &mut marks));
                         }
@@ -1709,6 +1676,14 @@ fn message_lines(
             }
         }
         Message::Assistant(assistant) => {
+            // Each call's result and facts, by its place in the reply.
+            let results = answers(assistant, next.map(|next| &**next.message));
+            let facts = next.zip(id).map(|(next, id)| {
+                let calls = CallRef::calls(id, assistant).map(|(at, call)| (at, &call.id));
+                next.facts.of(calls)
+            });
+            let facts = facts.into_iter().flatten().chain(std::iter::repeat(None));
+            let mut calls = (0..).zip(results).zip(facts);
             for (item_at, item) in assistant.content.iter().enumerate() {
                 look.renderers.at(Place::Message {
                     index: at,
@@ -1720,59 +1695,43 @@ fn message_lines(
                         lines.push(LookLine::default());
                         let marks =
                             id.map(|id| look.marks_in(MarkIn::Message { id, block: item_at }));
-                        lines.extend(
-                            MessageView {
-                                role: Role::Assistant,
-                                message: id,
-                                block: item_at,
-                                text: &text.text,
-                                marks: &marks.unwrap_or_default(),
-                                width,
-                                theme: *look.theme,
-                            }
-                            .default_lines(),
-                        );
+                        let marks = marks.unwrap_or_default();
+                        lines.extend(reply_lines(&text.text, &marks, width, look.theme));
                     }
                     AssistantContent::Reasoning(reasoning) => {
-                        lines.extend(
-                            MessageView {
-                                role: Role::Reasoning,
-                                message: id,
-                                block: item_at,
-                                text: &reasoning.text,
-                                marks: &[],
-                                width,
-                                theme: *look.theme,
-                            }
-                            .default_lines(),
-                        );
+                        lines.extend(reasoning_lines(&reasoning.text, width, look.theme));
                     }
                     AssistantContent::ToolCall(call) => {
-                        let result = tool_results(next).find(|result| result.call == call.id);
-                        let (facts, took) = look.facts.of(&call.id);
-                        let item = TranscriptItem::Call(call.id.clone());
-                        let view = ToolCallView {
-                            call,
-                            result,
-                            state: look.state(id, &call.id, result),
+                        let ((index, result), facts) = calls.next().unwrap_or_default();
+                        let at = id.map(|reply| CallRef { reply, index });
+                        let from = at.and_then(|at| look.forked_call(at));
+                        // Only an archived entry has no id, and no items.
+                        let item = at.map(CallItem::Reply);
+                        let call = || ToolRender {
+                            call: call.clone(),
+                            result: result.cloned(),
+                            state: look.state(at, result),
                             theme: *look.theme,
-                            facts,
-                            took,
-                            output: look.outputs.get(&call.id).map(String::as_str),
-                            children: look.children.get(&call.id).map_or(&[], Vec::as_slice),
+                            facts: facts.cloned(),
+                            took: at.and_then(|at| look.facts.took(from.or(look.agent), at)),
+                            output: at.and_then(|at| look.outputs.get(&at)).cloned(),
+                            children: look.children.get(at, from).cloned().unwrap_or_default(),
+                            item,
                         };
-                        let (drawn, decorated) = look.renderers.call_decorated(&view);
+                        let (drawn, decorated) = look.renderers.call_decorated(call);
                         let start = lines.len();
                         lines.extend(on_band(drawn, look.theme.tool));
-                        marks.push((item, start..lines.len()));
-                        for (name, rows) in decorated {
-                            let decoration = TranscriptItem::Decoration(call.id.clone(), name);
-                            marks.push((decoration, start + rows.start..start + rows.end));
+                        if let Some(at) = item {
+                            marks.push((TranscriptItem::Call(at), start..lines.len()));
+                            for (name, rows) in decorated {
+                                let decoration = TranscriptItem::Decoration(at, name);
+                                marks.push((decoration, start + rows.start..start + rows.end));
+                            }
                         }
                     }
                     // A provider item with no meaning here shows nothing.
                     other => {
-                        if let Some(block) = ContentBlock::of_assistant(other) {
+                        if let Some(block) = RenderContent::of_assistant(other) {
                             let view = (id, item_at, block, true);
                             content_lines(view, look, (&mut lines, &mut marks));
                         }
@@ -1782,22 +1741,23 @@ fn message_lines(
         }
     }
     if look.stops.under(id) {
-        lines.extend(stop_lines(message, look.theme));
-    }
-    if !matches!(message, Message::System { .. }) {
-        let decorated = DecoratedMessage {
-            message,
-            id,
-            author,
-        };
-        let (drawn, decorations) = look.renderers.message_decorations(&decorated);
-        let start = lines.len();
-        lines.extend(drawn);
-        for (name, rows) in decorations {
-            if let Some(id) = id {
-                let decoration = TranscriptItem::MessageDecoration(id, name);
-                marks.push((decoration, start + rows.start..start + rows.end));
+        match message {
+            Message::Assistant(_) => lines.push(Line::from("[stopped]").dim().into()),
+            Message::User { content } => {
+                let results = content
+                    .iter()
+                    .any(|item| matches!(item, UserContent::ToolResult(_)));
+                let band = if results {
+                    look.theme.tool
+                } else {
+                    look.theme.user
+                };
+                lines.extend(on_band(
+                    [Line::from("  [stopped before it was answered]").dim()],
+                    band,
+                ));
             }
+            Message::System { .. } => {}
         }
     }
     if let Some(id) = id {
@@ -1809,40 +1769,22 @@ fn message_lines(
     (lines, marks)
 }
 
-/// The stop drawn under `message`, the last of a turn a stop cut off:
-/// within a reply when it is one, else under the request or the results
-/// nothing answered.
-fn stop_lines(message: &Message, theme: &Theme) -> Vec<LookLine> {
-    match message {
-        Message::Assistant(_) => vec![Line::from("[stopped]").dim().into()],
-        Message::User { content } => {
-            let results = content
-                .iter()
-                .any(|item| matches!(item, UserContent::ToolResult(_)));
-            let band = if results { theme.tool } else { theme.user };
-            let stop = Line::from("  [stopped before it was answered]").dim();
-            on_band([stop], band).collect()
-        }
-        Message::System { .. } => Vec::new(),
-    }
-}
-
 /// Draws the content block `block`, the `index`-th of the message `id`
 /// (by `assistant` or not), by its kind's look, and marks its rows when
 /// the message has an id.
 fn content_lines(
-    (id, index, block, assistant): (Option<MessageId>, usize, ContentBlock<'_>, bool),
+    (id, index, block, assistant): (Option<MessageId>, usize, RenderContent, bool),
     look: &Look<'_>,
     (lines, marks): (&mut Vec<LookLine>, &mut Marks),
 ) {
-    let view = ContentView {
+    let content = ContentRender {
         message: id,
         index,
-        block,
+        content: block,
         assistant,
     };
     let start = lines.len();
-    lines.extend(look.renderers.content(&view));
+    lines.extend(look.renderers.content(content));
     if let Some(id) = id {
         marks.push((TranscriptItem::Content(id, index), start..lines.len()));
     }
@@ -1861,14 +1803,13 @@ fn delivered_lines(
         .header()
         .and_then(|header| text.strip_prefix(&header))
         .map_or(text, |body| body.trim_start_matches('\n'));
-    let label = author.label();
-    let view = EntryView {
+    let entry = || EntryRender {
         id,
-        plugin: plugin_name(author),
-        title: &label,
-        text: body,
+        plugin: plugin_name(author).to_owned(),
+        title: author.label(),
+        text: body.to_owned(),
     };
-    look.renderers.entry(&view)
+    look.renderers.entry(entry)
 }
 
 /// The lines of the notice `at` in the notices shown, coloured by its
@@ -1903,20 +1844,6 @@ pub(crate) fn on_band(
         line.line.style.bg = line.line.style.bg.or(Some(band));
         line
     })
-}
-
-/// Whether `message`'s lines depend on the width: a reply or its reasoning
-/// with a table.
-fn fitted(message: &Message) -> bool {
-    let Message::Assistant(assistant) = message else {
-        return false;
-    };
-    let texts = assistant.content.iter().filter_map(|item| match item {
-        AssistantContent::Text(text) => Some(text.text.as_str()),
-        AssistantContent::Reasoning(reasoning) => Some(reasoning.text.as_str()),
-        _ => None,
-    });
-    texts.into_iter().any(markdown::has_table)
 }
 
 /// `text`'s lines in one style.

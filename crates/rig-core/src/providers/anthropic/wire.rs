@@ -12,11 +12,11 @@
 
 use crate::catalog::ModelFacts;
 use crate::client::env::{self, EnvError};
-use crate::completion::options::FinalBody;
+use crate::completion::options::{FinalBody, OptionPolicy};
 use crate::completion::{CompletionRequest, ProviderCapabilities};
 use crate::error::EncodeError;
 use crate::operation::Completion;
-use crate::providers::internal::named_dialect;
+use crate::providers::internal::{credential_header, named_dialect};
 use crate::wire::{Body, Capabilities, Descriptor, Encoded, Framing, Mode, Secret, Wire};
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +51,11 @@ pub struct Dialect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Quirks {
+    /// How the dialect answers a request's typed options.
+    /// [`Quirks::gateway`] refuses every option set but `cache_key`, which it
+    /// omits from the request body (a session header can still carry it),
+    /// since no mapping is known for a gateway Rig does not ship.
+    pub option_policy: &'static OptionPolicy<Messages>,
     /// How `max_tokens` is defaulted when the caller sets none. Anthropic
     /// requires the field, so a wire that cannot supply it fails the request
     /// rather than sending one the API rejects.
@@ -117,6 +122,7 @@ impl Quirks {
     /// Anthropic's own contract.
     pub const fn anthropic() -> Self {
         Self {
+            option_policy: &super::options::ANTHROPIC,
             max_tokens: MaxTokens::ByModel,
             strict_tool_schemas: true,
             unsigned_thinking: false,
@@ -134,6 +140,7 @@ impl Quirks {
     /// known to reject it.
     pub const fn gateway() -> Self {
         Self {
+            option_policy: &super::options::GATEWAY,
             max_tokens: MaxTokens::Fixed(4096),
             strict_tool_schemas: false,
             unsigned_thinking: false,
@@ -225,6 +232,12 @@ pub const fn compatible(
 }
 
 impl Dialect {
+    /// This dialect answering typed options by `policy`.
+    pub const fn with_option_policy(mut self, policy: &'static OptionPolicy<Messages>) -> Self {
+        self.quirks.option_policy = policy;
+        self
+    }
+
     /// The `max_tokens` this dialect defaults `model` to, by the output
     /// limit `facts` give it where the dialect defaults by model.
     pub fn default_max_tokens(&self, facts: &ModelFacts, model: &str) -> Option<u64> {
@@ -238,29 +251,32 @@ impl Dialect {
 /// Z.AI's Anthropic-format endpoint.
 pub const ZAI: Dialect = compatible(
     crate::providers::zai::PROVIDER_NAME,
-    "https://api.z.ai/api/anthropic",
+    crate::providers::zai::ANTHROPIC_API_BASE_URL,
     "ZAI_API_KEY",
     Some("ZAI_ANTHROPIC_API_BASE"),
-);
+)
+.with_option_policy(&super::options::IMPLICIT_CACHE);
 
 /// MiniMax's Anthropic-format endpoint.
 pub const MINIMAX: Dialect = compatible(
     crate::providers::minimax::PROVIDER_NAME,
-    "https://api.minimax.io/anthropic",
+    crate::providers::minimax::GLOBAL_ANTHROPIC_API_BASE_URL,
     "MINIMAX_API_KEY",
     Some("MINIMAX_ANTHROPIC_API_BASE"),
-);
+)
+.with_option_policy(&super::options::MINIMAX);
 
 /// Moonshot's Anthropic-format endpoint, which sends and takes back
 /// thinking without a signature.
 pub const MOONSHOT: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &super::options::IMPLICIT_CACHE,
         unsigned_thinking: true,
         ..Quirks::gateway()
     },
     ..compatible(
         crate::providers::moonshot::PROVIDER_NAME,
-        "https://api.moonshot.ai/anthropic",
+        crate::providers::moonshot::ANTHROPIC_API_BASE_URL,
         "MOONSHOT_API_KEY",
         Some("MOONSHOT_ANTHROPIC_API_BASE"),
     )
@@ -269,10 +285,11 @@ pub const MOONSHOT: Dialect = Dialect {
 /// Xiaomi MiMo's Anthropic-format endpoint.
 pub const XIAOMIMIMO: Dialect = compatible(
     crate::providers::xiaomimimo::PROVIDER_NAME,
-    "https://api.xiaomimimo.com/anthropic",
+    crate::providers::xiaomimimo::ANTHROPIC_API_BASE_URL,
     "XIAOMI_MIMO_API_KEY",
     Some("XIAOMI_MIMO_ANTHROPIC_API_BASE"),
-);
+)
+.with_option_policy(&super::options::XIAOMIMIMO);
 
 /// An Ollama daemon's Messages-format endpoint. A local daemon takes no
 /// credential; Ollama's cloud takes its key only as a bearer token. Its
@@ -281,6 +298,7 @@ pub const XIAOMIMIMO: Dialect = compatible(
 /// [`Ollama`](crate::providers::ollama::Ollama) client.
 pub const OLLAMA: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &super::options::OLLAMA,
         auth: Auth::OptionalBearer,
         unsigned_thinking: true,
         // Its `output_config` reads only `effort`.
@@ -311,7 +329,7 @@ pub const OPENCODE: Dialect = compatible(
 pub const OPENCODE_GO: Dialect = Dialect {
     quirks: Quirks {
         session_header: Some(crate::providers::opencode::SESSION_HEADER),
-        ..Quirks::gateway()
+        ..OPENCODE.quirks
     },
     ..compatible(
         crate::providers::opencode::GO,
@@ -461,11 +479,12 @@ impl AnthropicConfig {
         betas: &[String],
     ) -> http::request::Builder {
         let builder = match self.dialect.quirks.auth {
-            Auth::ApiKey => builder.header("x-api-key", self.api_key.expose()),
+            Auth::ApiKey => credential_header(builder, "x-api-key", self.api_key.expose()),
             Auth::OptionalBearer if self.api_key.is_empty() => builder,
-            Auth::OptionalBearer => builder.header(
-                http::header::AUTHORIZATION,
-                format!("Bearer {}", self.api_key.expose()),
+            Auth::OptionalBearer => credential_header(
+                builder,
+                "authorization",
+                &format!("Bearer {}", self.api_key.expose()),
             ),
         };
         let builder = builder.header("anthropic-version", &self.version);
@@ -535,8 +554,7 @@ pub struct Messages {
 impl Messages {
     /// The same wire, encoding with `facts` and pricing its replies by
     /// them. The `max_tokens` a request without one defaults to becomes the
-    /// dialect's default for the model under `facts`; set another with
-    /// [`Self::with_default_max_tokens`] after this.
+    /// dialect's default for the model under `facts`.
     pub fn with_facts(mut self, facts: ModelFacts) -> Self {
         self.default_max_tokens = self
             .provider
@@ -546,10 +564,16 @@ impl Messages {
         self
     }
 
-    /// Set the `max_tokens` a request without one defaults to.
-    pub fn with_default_max_tokens(mut self, tokens: u64) -> Self {
-        self.default_max_tokens = Some(tokens);
-        self
+    /// The `max_tokens` a request to `model` sends: its own, else the
+    /// dialect's default for another model than the wire's, else the wire's.
+    pub(super) fn max_tokens(&self, request: &CompletionRequest, model: &str) -> Option<u64> {
+        let other_model = (model != self.model).then_some(model);
+        request
+            .max_tokens
+            .or_else(|| {
+                other_model.and_then(|m| self.provider.dialect.default_max_tokens(&self.facts, m))
+            })
+            .or(self.default_max_tokens)
     }
 
     /// Enable cache breakpoints on the system prompt, final tool, and final message block.
@@ -645,10 +669,10 @@ pub struct Prepared {
 impl Messages {
     /// Encode `request` as [`Wire::encode`] does, with `envelope` building
     /// the HTTP request in place of `POST /v1/messages` with an API key.
-    /// The framing, request-id header and projection stay this wire's, so
-    /// a platform that serves the Messages API at another address, with
-    /// other credentials or another body envelope, reads replies as this
-    /// wire does.
+    /// The framing and request-id header stay this wire's, so a platform
+    /// that serves the Messages API at another address, with other
+    /// credentials or another body envelope, reads replies as this wire
+    /// does.
     ///
     /// # Errors
     ///
@@ -690,8 +714,7 @@ impl Messages {
                 Mode::Streaming => Framing::Sse,
             },
         )
-        .with_request_id_header(self.provider.dialect.request_id_header)
-        .with_projection(MessagesDecoder::project))
+        .with_request_id_header(self.provider.dialect.request_id_header))
     }
 }
 
@@ -700,7 +723,7 @@ impl Wire for Messages {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = super::streaming::MessagesEvent;
-    type Decoder<'id> = MessagesDecoder;
+    type Decoder = MessagesDecoder;
     type Reassembler = super::streaming::document::Message;
 
     /// Constrained output decoding does not suppress strict tool calls. A
@@ -743,7 +766,7 @@ impl Wire for Messages {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         MessagesDecoder::new(self.provider.dialect.quirks)
     }
 }
@@ -755,13 +778,29 @@ impl crate::completion::ReplayTarget for Messages {
         self.provider.dialect.quirks.catalog_priced
     }
 
-    /// Section 6.1 of the typed-options design, by dialect and model class.
+    /// The dialect's [`Quirks::option_policy`].
     fn map_options(
         &self,
         request: &CompletionRequest,
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap {
-        super::options::map_options(self, request, fields)
+        (self.provider.dialect.quirks.option_policy.0)(self, request, fields)
+    }
+
+    /// Anthropic's and Ollama's own rules, each for its dialect only:
+    /// another Messages-format provider is sent every field it is given.
+    fn refused_fields(
+        &self,
+        request: &CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        match self.provider.dialect.name {
+            super::PROVIDER_NAME => super::options::claude_refused_fields(self, request, fields),
+            crate::providers::ollama::PROVIDER_NAME => {
+                super::options::ollama_refused_fields(fields)
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn facts(&self) -> Option<&ModelFacts> {

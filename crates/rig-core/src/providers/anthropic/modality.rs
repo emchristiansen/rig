@@ -18,7 +18,7 @@ use super::wire::AnthropicConfig;
 use crate::error::EncodeError;
 use crate::model::{ModelInfo, ModelList};
 pub use crate::operation::VerifyDecoder;
-use crate::operation::{ModelListing, ModelPage, Verify as VerifyOp};
+use crate::operation::{ModelListing, Verify as VerifyOp};
 use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 
 impl AnthropicConfig {
@@ -35,6 +35,22 @@ impl AnthropicConfig {
             provider: self.clone(),
         }
     }
+
+    /// One `GET /v1/models` page's request, after `cursor` when the previous
+    /// page named one.
+    fn models_request(&self, cursor: Option<&str>) -> Result<http::Request<Body>, EncodeError> {
+        let uri = match cursor {
+            Some(cursor) => format!(
+                "{}{}",
+                self.base_url,
+                crate::providers::internal::with_query_pairs("/v1/models", &[("after_id", cursor)],)
+            ),
+            None => format!("{}/v1/models", self.base_url),
+        };
+        self.headers(http::Request::get(uri))
+            .body(Body::empty())
+            .map_err(EncodeError::from)
+    }
 }
 
 /// The model-listing wire: `GET /v1/models`, cursor-paged.
@@ -49,7 +65,7 @@ impl Wire for Models {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ModelsPage;
-    type Decoder<'id> = DocumentDecoder<ModelListing, ModelsPage>;
+    type Decoder = DocumentDecoder<ModelListing, ModelsPage>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -58,12 +74,12 @@ impl Wire for Models {
 
     fn encode(&self, cursor: Option<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
         Ok(Encoded::new(
-            self.models_request(cursor.as_deref())?,
+            self.provider.models_request(cursor.as_deref())?,
             Framing::Whole,
         ))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["data"]),
             |page| {
@@ -71,30 +87,12 @@ impl Wire for Models {
                 let next = page
                     .last_id
                     .filter(|cursor| page.has_more && !cursor.is_empty());
-                Ok(ModelPage {
-                    models: ModelList::new(page.data.into_iter().map(ModelInfo::from).collect()),
+                Ok(ModelList {
+                    data: page.data.into_iter().map(ModelInfo::from).collect(),
                     next,
                 })
             },
         )
-    }
-}
-
-impl Models {
-    /// One page's request, after `cursor` when the previous page named one.
-    fn models_request(&self, cursor: Option<&str>) -> Result<http::Request<Body>, EncodeError> {
-        let uri = match cursor {
-            Some(cursor) => format!(
-                "{}{}",
-                self.provider.base_url,
-                crate::providers::internal::with_query_pairs("/v1/models", &[("after_id", cursor)],)
-            ),
-            None => format!("{}/v1/models", self.provider.base_url),
-        };
-        self.provider
-            .headers(http::Request::get(uri))
-            .body(Body::empty())
-            .map_err(EncodeError::from)
     }
 }
 
@@ -105,7 +103,6 @@ pub struct ModelsPage {
     data: Vec<ModelEntry>,
     #[serde(default)]
     has_more: bool,
-    #[serde(default)]
     last_id: Option<String>,
 }
 
@@ -134,7 +131,7 @@ impl Wire for Verify {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ();
-    type Decoder<'id> = VerifyDecoder;
+    type Decoder = VerifyDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -142,17 +139,13 @@ impl Wire for Verify {
     }
 
     fn encode(&self, _request: (), _mode: Mode) -> Result<Encoded, EncodeError> {
-        let request = self
-            .provider
-            .headers(http::Request::get(format!(
-                "{}/v1/models",
-                self.provider.base_url
-            )))
-            .body(Body::empty())?;
-        Ok(Encoded::new(request, Framing::Whole))
+        Ok(Encoded::new(
+            self.provider.models_request(None)?,
+            Framing::Whole,
+        ))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         VerifyDecoder
     }
 }

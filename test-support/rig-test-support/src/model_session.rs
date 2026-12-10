@@ -32,20 +32,20 @@ use rig_core::completion::{
     ProviderOptions, ProviderToolDefinition, Reasoning,
 };
 use rig_core::message::{
-    AssistantContent, Document, DocumentData, DocumentMediaType, DocumentSourceKind, Image,
+    AssistantContent, DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind, Image,
     ImageMediaType, ToolChoice, UserContent,
 };
 use rig_core::providers::anthropic;
-use rig_core::providers::anthropic::extension::AnthropicExt;
-use rig_core::providers::openai::extension::{Include, OpenAiOptions};
+use rig_core::providers::anthropic::extension::reply as anthropic_reply;
+use rig_core::providers::openai::extension::{self as openai, Include};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::cache_cost::CacheRates;
 use crate::cache_longrun::{
     self, CacheWire, Limits, LongRun, LookupOrder, RunLog, SUPPORT_PREAMBLE, chat, chat_streamed,
 };
 use crate::cassette_models::{AnthropicModels, MapWire, OpenAiModels};
-use rig_core::completion::CacheRates;
 
 /// Text the main conversation's first user message carries, so the cache
 /// figures read only that conversation from a fixture that holds many.
@@ -360,10 +360,10 @@ impl RequestOptions {
     }
 
     /// `generation` beside OpenAI's provider options.
-    fn openai(generation: GenerationOptions, options: OpenAiOptions) -> Self {
+    fn openai(generation: GenerationOptions, provider: ProviderOptions) -> Self {
         Self {
             generation,
-            provider: ProviderOptions::new().set(options),
+            provider,
         }
     }
 
@@ -371,7 +371,7 @@ impl RequestOptions {
     fn stateless() -> Self {
         Self::openai(
             GenerationOptions::default(),
-            OpenAiOptions::new().store(false),
+            ProviderOptions::new().set(openai::STORE, false),
         )
     }
 
@@ -735,7 +735,7 @@ pub async fn anthropic(
         // conversation carries a citations document from its first request
         // (a later first one would miss the whole cache), and Anthropic
         // requires citations on every document or none, so the PDF has them.
-        let rust_goals = UserContent::Document(Document {
+        let rust_goals = UserContent::Document(DocumentContent {
             data: DocumentData::Text(
                 "Rust is a systems programming language focused on three goals: \
                  safety, speed, and concurrency."
@@ -747,7 +747,7 @@ pub async fn anthropic(
                 "citations": { "enabled": true }
             })),
         });
-        let pdf = UserContent::Document(Document {
+        let pdf = UserContent::Document(DocumentContent {
             data: DocumentSourceKind::Url(PDF_URL.to_owned()).into(),
             media_type: None,
             additional_params: Some(json!({
@@ -960,7 +960,7 @@ pub async fn anthropic(
         "{}: stopped before delta: {text:?}",
         session.run
     );
-    let stop_reason = response.extras_lossy::<AnthropicExt>().stop_reason;
+    let stop_reason = response.extra(anthropic_reply::STOP_REASON).ok().flatten();
     assert!(
         stop_reason.as_deref() == Some("stop_sequence"),
         "{}: stop_reason stop_sequence, saw {stop_reason:?}",
@@ -1033,7 +1033,7 @@ pub async fn anthropic(
             .build();
         let answer = agent
             .prompt(user(vec![
-                UserContent::Document(Document {
+                UserContent::Document(DocumentContent {
                     data: DocumentSourceKind::FileId(file_id).into(),
                     media_type: Some(DocumentMediaType::PDF),
                     additional_params: None,
@@ -1359,13 +1359,13 @@ pub async fn openai(
     // Low effort, so every model reasons and its encrypted reasoning rides
     // the history; the pro models keep their default effort and ask for the
     // encrypted reasoning themselves (rig adds it only beside `reasoning`).
-    let shared = OpenAiOptions::new()
-        .prompt_cache_key(cache_key(profile.model))
-        .store(false);
+    let shared = ProviderOptions::new()
+        .set(openai::PROMPT_CACHE_KEY, cache_key(profile.model))
+        .set(openai::STORE, false);
     let options = if profile.pro {
         RequestOptions::openai(
             GenerationOptions::default(),
-            shared.include([Include::ReasoningEncryptedContent]),
+            shared.set(openai::INCLUDE, [Include::ReasoningEncryptedContent]),
         )
     } else {
         RequestOptions::openai(GenerationOptions::default().reasoning(Effort::Low), shared)

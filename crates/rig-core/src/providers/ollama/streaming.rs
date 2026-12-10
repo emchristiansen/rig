@@ -16,14 +16,14 @@
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::completion::{FinishReason, Usage};
+use crate::completion::{FinishReason, Usage, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::message::{CallId, ToolName};
-use crate::observe::ObservedError;
+use crate::message::ToolName;
 use crate::operation::{Block, Completion, Finish};
 use crate::providers::internal::wire;
-use crate::wire::{AdapterVerdict, Decoder, Flow, ObservationSink, Out, WireEvent, WireFrame};
+use crate::wire::reply::Note;
+use crate::wire::{Decoder, Flow, Out, WireEvent, WireFrame};
 
 /// The keys that make a JSON line a chat record: every record carries
 /// `message` or `done`, and an in-band failure carries `error`.
@@ -95,7 +95,7 @@ fn partial_suffix(text: &str, tag: &str) -> usize {
         .unwrap_or(0)
 }
 
-impl<'id> Decoder<'id, Completion> for ChatDecoder {
+impl Decoder<Completion> for ChatDecoder {
     type Event = ChatRecord;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ChatRecord> {
@@ -107,7 +107,7 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
     fn decode(
         &mut self,
         ChatRecord(fields): ChatRecord,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         let record = Value::Object(fields);
         if let Some(error) = record.get("error").filter(|error| !error.is_null()) {
@@ -117,7 +117,7 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
         if let Some(model) = record.str("model").filter(|model| !model.is_empty())
             && self.model.as_deref() != Some(model)
         {
-            tracing::Span::current().record("gen_ai.response.model", model);
+            out.note(Note::Record("gen_ai.response.model", model.to_owned()));
             self.model = Some(model.to_owned());
         }
         let message = record.get("message").unwrap_or(&Value::Null);
@@ -150,7 +150,10 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
         let usage = Usage {
             input_tokens: input,
             output_tokens: output,
-            total_tokens: input.zip(output).map(|(input, output)| input + output),
+            total_tokens: input
+                .zip(output)
+                .map(|(input, output)| token_sum([input, output]))
+                .transpose()?,
             cached_input_tokens: record.u64("prompt_eval_cached_count"),
             ..Usage::default()
         };
@@ -244,7 +247,9 @@ impl ChatDecoder {
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
         ) else {
-            tracing::warn!("Ollama sent a tool call without a name; nothing can answer it");
+            out.note(Note::Warn(
+                "Ollama sent a tool call without a name; nothing can answer it",
+            ));
             return Ok(());
         };
         let arguments = match call.at("/function/arguments") {
@@ -255,33 +260,11 @@ impl ChatDecoder {
         self.release(out)?;
         out.end_run()?;
         self.called = true;
-        let id = CallId::from_wire(call.str("id").unwrap_or_default());
+        let id = out.call_id(call.str("id").unwrap_or_default());
         let index = out.fresh_index();
         out.open(index, Block::Call { id, name }, call.clone())?;
         out.push(index, &arguments)?;
         out.finish(index)
-    }
-
-    /// Project the verdict and an error envelope off one raw record
-    /// before normalization discards them. A payload that is not JSON
-    /// projects nothing.
-    pub(crate) fn project(payload: &[u8], sink: &mut ObservationSink<'_>) {
-        let Ok(record) = serde_json::from_slice::<Value>(payload) else {
-            return;
-        };
-        let verdict = match record.str("done_reason") {
-            Some(reason) => AdapterVerdict {
-                finish_reason: Some(sink.scrub(reason)),
-                block_reason: None,
-                detail: None,
-                model: record.str("model").map(|model| sink.scrub(model)),
-            },
-            None => AdapterVerdict::default(),
-        };
-        sink.provider(verdict, None);
-        if let Some(error) = ObservedError::of(&record) {
-            error.emit(sink);
-        }
     }
 }
 

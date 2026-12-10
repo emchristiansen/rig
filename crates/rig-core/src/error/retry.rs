@@ -1,26 +1,22 @@
-//! What a failed call's report says about retrying it, for a retry policy
-//! such as rig-ecs's: the wait asked for, and whether the request outgrew
-//! the model's context window.
+//! What a failed call's report says about retrying it, for a retry policy:
+//! the wait asked for, and whether the request outgrew the model's context
+//! window.
 
 use std::time::{Duration, SystemTime};
 
-use super::{ErrorKind, ErrorReport};
+use super::ErrorReport;
 
 /// The code of a report that the request outgrew the context window.
-const CONTEXT_OVERFLOW: &str = "context_length_exceeded";
+pub(crate) const CONTEXT_OVERFLOW: &str = "context_length_exceeded";
 
 impl ErrorReport {
-    /// A request error saying the request does not fit the model's context
-    /// window, which [`is_context_overflow`](Self::is_context_overflow)
-    /// recognizes.
-    pub fn context_overflow(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Request, message).with_code(CONTEXT_OVERFLOW)
-    }
-
     /// The wait the provider asked for, as of `now`: the `retry-after-ms`
-    /// header (OpenAI), else `retry-after` in seconds or as an HTTP date,
+    /// header (OpenAI), else `retry-after` in seconds or as an HTTP date;
+    /// else the same two in a `headers` object the body's error carries, as
+    /// the Codex backend's stream `error` event nests them
+    /// (`{"type":"error","error":{..,"headers":{"retry-after":"327"}}}`);
     /// else a hint in the body: Gemini's `"retryDelay": "2s"` or OpenAI's
-    /// "try again in 1.5s".
+    /// "try again in 1.5s" or "try again in 6m0s".
     pub fn retry_after(&self, now: SystemTime) -> Option<Duration> {
         let header = |name: &str| {
             self.provider_response_headers()
@@ -28,21 +24,14 @@ impl ErrorReport {
                 .and_then(|value| value.to_str().ok())
                 .map(str::trim)
         };
-        if let Some(millis) = header("retry-after-ms").and_then(|value| value.parse::<f64>().ok()) {
-            return seconds(millis / 1000.0);
+        if let Some(wait) = header_wait(header, now) {
+            return Some(wait);
         }
-        if let Some(value) = header("retry-after") {
-            return match value.parse::<f64>() {
-                Ok(secs) => seconds(secs),
-                Err(_) => httpdate::parse_http_date(value)
-                    .ok()
-                    .map(|at| at.duration_since(now).unwrap_or_default()),
-            };
+        let body = self.provider_response_body().unwrap_or(&self.message);
+        if let Some(wait) = body_headers_wait(body, now) {
+            return Some(wait);
         }
-        let body = self
-            .provider_response_body()
-            .unwrap_or(&self.message)
-            .to_ascii_lowercase();
+        let body = body.to_ascii_lowercase();
         ["\"retrydelay\"", "try again in "]
             .iter()
             .find_map(|marker| {
@@ -52,26 +41,22 @@ impl ErrorReport {
     }
 
     /// Whether this report says the request does not fit the model's
-    /// context window: the `context_length_exceeded` code, a 413, or the
-    /// provider saying so in its own words, less rate limits that happen to
-    /// mention tokens. A retryable failure is never an overflow, which fails
-    /// the same way every time (Bedrock's "too many tokens" throttling is
-    /// retryable).
+    /// context window: agrees with [`Self::failure_class`] being
+    /// [`crate::error::FailureClass::ContextOverflow`].
     pub fn is_context_overflow(&self) -> bool {
-        if self.code.as_deref() == Some(CONTEXT_OVERFLOW) {
-            return true;
-        }
-        if self.is_retryable() {
-            return false;
-        }
+        self.failure_class() == crate::error::FailureClass::ContextOverflow
+    }
+
+    /// Whether a non-retryable report carries a 413 status or overflow wording
+    /// in its message or preserved provider body.
+    pub(crate) fn has_overflow_signal(&self) -> bool {
         if self.http_status == Some(413) {
             return true;
         }
         [Some(self.message.as_str()), self.provider_response_body()]
             .into_iter()
             .flatten()
-            .map(str::to_ascii_lowercase)
-            .any(|text| says_overflow(&text) && !says_rate_limit(&text))
+            .any(says_context_overflow)
     }
 }
 
@@ -106,6 +91,13 @@ const OVERFLOW: &[&str] = &[
     "token limit exceeded",
 ];
 
+/// Whether `text`, in any case, says the context is full, less rate limits
+/// that happen to mention tokens.
+pub(crate) fn says_context_overflow(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    says_overflow(&text) && !says_rate_limit(&text)
+}
+
 /// Whether lower-case `text` says the context is full.
 fn says_overflow(text: &str) -> bool {
     OVERFLOW.iter().any(|phrase| text.contains(phrase))
@@ -121,25 +113,96 @@ fn says_rate_limit(text: &str) -> bool {
         || text.contains("too many requests")
 }
 
+/// The wait the `retry-after-ms` and `retry-after` values `header` reads
+/// ask for, as of `now`: milliseconds, else seconds or an HTTP date.
+fn header_wait<'a>(header: impl Fn(&str) -> Option<&'a str>, now: SystemTime) -> Option<Duration> {
+    if let Some(millis) = header("retry-after-ms").and_then(|value| value.parse::<f64>().ok()) {
+        return seconds(millis / 1000.0);
+    }
+    let value = header("retry-after")?;
+    match value.parse::<f64>() {
+        Ok(secs) => seconds(secs),
+        Err(_) => httpdate::parse_http_date(value)
+            .ok()
+            .map(|at| at.duration_since(now).unwrap_or_default()),
+    }
+}
+
+/// The wait the `headers` object of the error `body` carries asks for: at
+/// `error.headers` (a stream `error` event or an error envelope) or
+/// `response.error.headers` (a `response.failed` event). Header names are
+/// matched in any case; a value is a string or a number.
+fn body_headers_wait(body: &str, now: SystemTime) -> Option<Duration> {
+    let doc: serde_json::Value = serde_json::from_str(body).ok()?;
+    let headers = ["/error/headers", "/response/error/headers"]
+        .iter()
+        .find_map(|pointer| doc.pointer(pointer).and_then(serde_json::Value::as_object))?;
+    let values: Vec<(String, String)> = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let value = match value {
+                serde_json::Value::String(text) => text.trim().to_owned(),
+                serde_json::Value::Number(number) => number.to_string(),
+                _ => return None,
+            };
+            Some((name.to_ascii_lowercase(), value))
+        })
+        .collect();
+    let header = |name: &str| {
+        values
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    header_wait(header, now)
+}
+
 /// `secs` as a duration, when it is a sane one.
-fn seconds(secs: f64) -> Option<Duration> {
+pub(super) fn seconds(secs: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(secs.max(0.0)).ok()
 }
 
-/// The wait `text` starts with: a number and `ms` or `s`.
-fn hinted_wait(text: &str) -> Option<Duration> {
-    let end = text
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(text.len());
-    let amount: f64 = text.get(..end)?.parse().ok()?;
-    let unit = text.get(end..)?.trim_start();
-    let unit_end = unit
-        .find(|c: char| !c.is_ascii_alphanumeric())
-        .unwrap_or(unit.len());
-    match unit.get(..unit_end)? {
-        "ms" => seconds(amount / 1000.0),
-        "s" => seconds(amount),
-        _ => None,
+/// The wait `text` starts with, as Go writes a duration: numbers each
+/// followed by `h`, `m`, `s`, `ms`, `us`, `µs` or `ns` (`6m0s`, `1h2m3.5s`,
+/// `20ms`, `.5s`). A space may part the first number from its unit
+/// (`1.5 s`).
+pub(super) fn hinted_wait(text: &str) -> Option<Duration> {
+    let mut rest = text;
+    let mut total = None;
+    loop {
+        let digits = rest.strip_prefix('.').unwrap_or(rest);
+        if !digits.starts_with(|c: char| c.is_ascii_digit()) {
+            return seconds(total?);
+        }
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let amount: f64 = rest.get(..end)?.parse().ok()?;
+        let unit = rest.get(end..)?;
+        let unit = if total.is_none() {
+            unit.trim_start()
+        } else {
+            unit
+        };
+        // Go writes the micro sign; the Greek mu looks the same.
+        let (micro, unit) = match unit.strip_prefix(['\u{b5}', '\u{3bc}']) {
+            Some(unit) => (true, unit),
+            None => (false, unit),
+        };
+        let unit_end = unit
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(unit.len());
+        let scale = match (micro, unit.get(..unit_end)?) {
+            (false, "h") => 3600.0,
+            (false, "m") => 60.0,
+            (false, "s") => 1.0,
+            (false, "ms") => 0.001,
+            (false, "us") | (true, "s") => 1e-6,
+            (false, "ns") => 1e-9,
+            _ => return None,
+        };
+        total = Some(total.unwrap_or(0.0) + amount * scale);
+        rest = unit.get(unit_end..)?;
     }
 }
 

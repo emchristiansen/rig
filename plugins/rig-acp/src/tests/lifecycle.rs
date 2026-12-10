@@ -3,6 +3,8 @@
 //! signal, ends every session and its tools. Linux, which shows each
 //! process's environment.
 
+#![allow(clippy::disallowed_methods, reason = "test fixtures")]
+
 use super::*;
 
 /// The process running `session`.
@@ -174,8 +176,9 @@ fn a_loaded_session_shows_each_call_under_its_live_id() {
                 .mcp_servers(vec![slow.clone()]);
             match driven.cx.send_request(load).block_task().await {
                 Ok(_) => loaded = true,
-                // Until the router cleaned up after the killed process.
-                Err(error) if error.message.contains("already open") => {
+                // Until the router cleaned up after the killed process, the
+                // load goes to it, which ended.
+                Err(error) if error.message.contains("ended before it answered") => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -219,6 +222,8 @@ fn a_loaded_session_shows_each_call_under_its_live_id() {
     assert!(router.is_some());
 }
 
+/// SIGTERM ends the router, its sessions and their tools, and first
+/// answers the open prompt `cancelled`, after its tool's closing update.
 #[test]
 fn sigterm_ends_the_router_its_sessions_and_their_tools() {
     let place = Place::new("sigterm");
@@ -231,8 +236,7 @@ fn sigterm_ends_the_router_its_sessions_and_their_tools() {
         let Some(new) = new else { return };
         let id = new.session_id;
         assert!(driven.model(&id, "test/wait").await);
-        let request = acp::PromptRequest::new(id.clone(), vec!["Wait.".into()]);
-        let prompt = driven.cx.send_request(request);
+        let prompt = driven.send(&id, "Wait.");
         assert!(driven.until(|_| sleeping(place) && serving(place)).await);
         pid = driven.router;
         let Some(router) = pid else { return };
@@ -247,15 +251,85 @@ fn sigterm_ends_the_router_its_sessions_and_their_tools() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!alive(router) && processes_of(place).is_empty());
-        prompt.block_task().await.ok();
+        let answer = prompt.await;
+        assert!(
+            matches!(answer, Ok(acp::StopReason::Cancelled)),
+            "{answer:?}"
+        );
+        let steps = tool_steps(driven, &id);
+        let closed = steps.last().is_some_and(|(_, status)| {
+            matches!(
+                status,
+                acp::ToolCallStatus::Failed | acp::ToolCallStatus::Completed
+            )
+        });
+        assert!(closed, "{steps:?}");
+        // The closing update comes before the answer.
+        let seen = driven.seen();
+        let answered = seen
+            .events
+            .iter()
+            .position(|event| matches!(event, Event::Answered(session) if *session == id));
+        let updated = seen.events.iter().rposition(
+            |event| matches!(event, Event::Update(session, acp::SessionUpdate::ToolCallUpdate(_)) if *session == id),
+        );
+        assert!(
+            updated
+                .zip(answered)
+                .is_some_and(|(updated, answered)| updated < answered)
+        );
     });
     assert!(pid.is_some() && router.is_some());
     assert!(eventually(|| processes_of(place).is_empty()));
 }
 
+/// A line past the limit from the editor, while a prompt runs, ends what
+/// the router reads as a closed stdin does: the running prompt is still
+/// answered `cancelled`, after its tool's closing update, and the router
+/// ends.
+#[test]
+fn a_line_past_the_limit_ends_the_input_and_the_open_prompt_is_answered() {
+    let mut place = Place::new("oversized");
+    place.limit = Some(16 * 1024);
+    let place = &place;
+    let mut pid = None;
+    let router = drive(place, acp::ClientCapabilities::new(), async |driven| {
+        let new = driven.new_session(Vec::new()).await;
+        assert!(new.is_some(), "no session");
+        let Some(new) = new else { return };
+        let id = new.session_id;
+        assert!(driven.model(&id, "test/wait").await);
+        let request = acp::PromptRequest::new(id.clone(), vec!["Wait.".into()]);
+        let prompt = driven.cx.send_request(request);
+        assert!(driven.until(|_| sleeping(place)).await);
+        pid = driven.router;
+        let large = acp::PromptRequest::new(id.clone(), vec!["x".repeat(32 * 1024).into()]);
+        let refused = driven.cx.send_request(large);
+        let answer = prompt.block_task().await.map(|answer| answer.stop_reason);
+        assert!(
+            matches!(answer, Ok(acp::StopReason::Cancelled)),
+            "{answer:?}"
+        );
+        let steps = tool_steps(driven, &id);
+        let closed = steps.last().is_some_and(|(_, status)| {
+            matches!(
+                status,
+                acp::ToolCallStatus::Failed | acp::ToolCallStatus::Completed
+            )
+        });
+        assert!(closed, "{steps:?}");
+        drop(refused);
+    });
+    assert!(router.is_some());
+    assert!(pid.is_some_and(|pid| eventually(|| !alive(pid))));
+    assert!(eventually(|| processes_of(place).is_empty()));
+}
+
 #[test]
 fn a_stopped_session_process_closes_within_its_grace() {
-    let place = Place::new("stopped");
+    let grace = Duration::from_secs(1);
+    let mut place = Place::new("stopped");
+    place.env.push((GRACE_MS.into(), "1000".into()));
     let place = &place;
     let router = drive(place, acp::ClientCapabilities::new(), async |driven| {
         let new = driven.new_session(Vec::new()).await;
@@ -277,7 +351,7 @@ fn a_stopped_session_process_closes_within_its_grace() {
             .cx
             .send_request(acp::CloseSessionRequest::new(id.clone()));
         // Its answer's grace, then its connection's, then it is killed.
-        let bound = crate::router::GRACE * 3;
+        let bound = grace * 3;
         let closed = tokio::time::timeout(bound, close.block_task()).await;
         assert!(closed.is_ok_and(|closed| closed.is_ok()));
         assert!(eventually(|| process_of(place, &id).is_none()));
@@ -288,7 +362,9 @@ fn a_stopped_session_process_closes_within_its_grace() {
 
 #[test]
 fn a_close_sent_while_its_session_loads_closes_it() {
-    let place = Place::new("closing");
+    let grace = Duration::from_millis(1500);
+    let mut place = Place::new("closing");
+    place.env.push((GRACE_MS.into(), "1500".into()));
     let place = &place;
     let router = drive(place, acp::ClientCapabilities::new(), async |driven| {
         let new = driven.new_session(Vec::new()).await;
@@ -327,7 +403,7 @@ fn a_close_sent_while_its_session_loads_closes_it() {
             .args(["-STOP", &pid.to_string()])
             .status();
         assert!(stopped.is_ok_and(|stopped| stopped.success()));
-        let bound = crate::router::GRACE * 4;
+        let bound = grace * 4;
         let closed = tokio::time::timeout(bound, close()).await;
         assert!(closed.is_ok_and(|closed| closed.is_ok()));
         assert!(loading.block_task().await.is_err());
@@ -376,4 +452,81 @@ fn a_late_answer_for_a_killed_session_leaves_the_others_working() {
         );
     });
     assert!(router.is_some());
+}
+
+#[test]
+fn startup_signal_exits_with_signal_code() {
+    let place = Place::new("startup-signal");
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut args = libtest("agent");
+    args.push("--".into());
+    args.push(crate::session::FRONT.into());
+    let session = rig_harness::harness_protocol::SessionId::generate();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    assert!(runtime.is_ok(), "tokio runtime");
+    let Ok(runtime) = runtime else { return };
+    let code = runtime.block_on(async {
+        let mut child = tokio::process::Command::new(exe)
+            .args(args)
+            .env(AGENT, "1")
+            .env(rig_harness::harness_protocol::env::HOME, &place.home)
+            .env(
+                rig_harness::harness_protocol::env::SESSION,
+                session.as_str(),
+            )
+            .current_dir(&place.project)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let pid = child.id()?;
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let (transport, _input) = lines(
+            stdin,
+            stdout,
+            Writer::inline(std::io::sink(), std::io::sink()),
+            crate::LINE_LIMIT,
+        );
+        let status = Arc::new(Mutex::new(None));
+        let recorded = status.clone();
+        let mut child = Some(child);
+        let _ = Client
+            .builder()
+            .name("rig-acp-startup-signal-test")
+            .connect_with(transport, async move |cx| {
+                // Send `initialize` and wait for its response to prove `install`
+                // installed signal handlers and entered `wait_for_open`.
+                let init = acp::InitializeRequest::new(ProtocolVersion::V1);
+                let answered = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    cx.send_request(init).block_task(),
+                )
+                .await;
+                if matches!(answered, Ok(Ok(_))) {
+                    let killed = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status();
+                    if killed.is_ok_and(|s| s.success())
+                        && let Some(mut process) = child.take()
+                        && let Ok(Ok(exited)) =
+                            tokio::time::timeout(Duration::from_secs(10), process.wait()).await
+                        && let Ok(mut slot) = recorded.lock()
+                    {
+                        *slot = exited.code();
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        status.lock().ok().and_then(|slot| *slot)
+    });
+    assert_eq!(
+        code,
+        Some(i32::from(rig_harness::harness_protocol::SIGNAL_EXIT_CODE)),
+        "startup wait interrupted by SIGTERM after initialize must exit with SIGNAL_EXIT_CODE"
+    );
 }

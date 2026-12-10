@@ -54,9 +54,7 @@ impl<C> FrameTee<C> {
     }
 }
 
-impl<C: rig_http::ws_client::WebSocketConnection> rig_http::ws_client::WebSocketConnection
-    for FrameTee<C>
-{
+impl<C: WebSocketConnection> WebSocketConnection for FrameTee<C> {
     fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, Result<()>> {
         self.inner.send(frame)
     }
@@ -74,9 +72,7 @@ impl<C: rig_http::ws_client::WebSocketConnection> rig_http::ws_client::WebSocket
     fn close(&mut self, frame: Option<CloseFrame>) -> WasmBoxedFuture<'_, Result<()>> {
         self.inner.close(frame)
     }
-}
 
-impl<C: WebSocketConnection> WebSocketConnection for FrameTee<C> {
     fn recv_ready(&mut self) -> WasmBoxedFuture<'_, Result<ReadyFrame>> {
         Box::pin(async move {
             let ready = self.inner.recv_ready().await?;

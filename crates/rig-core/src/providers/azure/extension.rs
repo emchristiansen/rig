@@ -1,23 +1,25 @@
-//! Azure OpenAI's typed request options and reply extras, on Chat
-//! Completions: OpenAI's Chat fields and Azure's own data sources.
+//! Azure OpenAI's typed request options and reply keys, on Chat
+//! Completions: OpenAI's Chat keys, re-exported here bound to
+//! [`AzureExt`], and Azure's own data sources. Its reply keys are in
+//! [`reply`].
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::azure::extension::{AzureOptions};
+//! use rig_core::providers::azure::extension as azure;
 //!
-//! let options = AzureOptions::new().logprobs(true);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .opt(azure::LOGPROBS, true)
+//!     .opt(azure::TOP_LOGPROBS, 2);
 //! # let _ = request;
 //! ```
 
-use serde::Serialize;
 use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
-use crate::message::Api;
+use crate::completion::{
+    BoundMapOpt, BoundOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports,
+};
 use crate::providers::openai::extension::{
-    ChatOptions, CompletionTokensDetails, PromptTokensDetails,
+    self as openai, AudioOutput, Modality, OpenAiChat, OpenAiReply, Prediction, WebSearchOptions,
 };
 
 /// Azure OpenAI's extension marker.
@@ -26,127 +28,84 @@ pub struct AzureExt;
 
 impl ProviderExtension for AzureExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = AzureOptions;
-    type Extras = AzureExtras;
 }
 
-/// Azure OpenAI's request options, sent on Chat Completions.
-///
-/// The Chat field setters here write the same field as
-/// [`chat`](Self::chat), which replaces every such field set before it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct AzureOptions {
-    /// Sent on Chat Completions only.
-    #[serde(rename = "openai.chat")]
-    pub chat: AzureChat,
+impl Supports<OpenAiChat> for AzureExt {
+    const SECTION: &'static str = "openai.chat";
 }
 
-/// The Chat Completions fields Azure takes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct AzureChat {
-    /// OpenAI's Chat fields.
-    #[serde(flatten)]
-    pub openai: ChatOptions,
-    /// The data sources the model answers from
-    /// (<https://learn.microsoft.com/en-us/azure/ai-foundry/openai/references/on-your-data>),
-    /// each sent as given.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub data_sources: Vec<Value>,
+/// The Chat Completions keys only Azure takes.
+#[derive(Clone, Copy, Debug)]
+pub struct AzureChat(());
+
+impl Supports<AzureChat> for AzureExt {
+    const SECTION: &'static str = "openai.chat";
 }
 
-impl AzureOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Send OpenAI's Chat fields `chat`.
-    pub fn chat(mut self, chat: ChatOptions) -> Self {
-        self.chat.openai = chat;
-        self
-    }
-
-    /// Answer from `source` too, such as an Azure AI Search index.
-    pub fn data_source(mut self, source: Value) -> Self {
-        self.chat.data_sources.push(source);
-        self
-    }
-
-    /// Apply `set` to OpenAI's Chat fields.
-    fn with_openai(mut self, set: impl FnOnce(ChatOptions) -> ChatOptions) -> Self {
-        self.chat.openai = set(std::mem::take(&mut self.chat.openai));
-        self
-    }
-
-    /// Whether the reply carries log probabilities, as
-    /// [`ChatOptions::logprobs`].
-    pub fn logprobs(self, logprobs: bool) -> Self {
-        self.with_openai(|chat| chat.logprobs(logprobs))
-    }
-
-    /// Report the `count` most likely tokens per position, as
-    /// [`ChatOptions::top_logprobs`].
-    pub fn top_logprobs(self, count: u8) -> Self {
-        self.with_openai(|chat| chat.top_logprobs(count))
-    }
-
-    /// Set the frequency penalty, as [`ChatOptions::frequency_penalty`].
-    pub fn frequency_penalty(self, penalty: f64) -> Self {
-        self.with_openai(|chat| chat.frequency_penalty(penalty))
-    }
-
-    /// Set the presence penalty, as [`ChatOptions::presence_penalty`].
-    pub fn presence_penalty(self, penalty: f64) -> Self {
-        self.with_openai(|chat| chat.presence_penalty(penalty))
-    }
-
-    /// Bias token id `token` by `bias`, as [`ChatOptions::logit_bias`].
-    pub fn logit_bias(self, token: u32, bias: i32) -> Self {
-        self.with_openai(|chat| chat.logit_bias(token, bias))
-    }
-
-    /// Predict the output as `content`, as [`ChatOptions::prediction`].
-    pub fn prediction(self, content: impl Into<String>) -> Self {
-        self.with_openai(|chat| chat.prediction(content))
-    }
+impl OptionSchema for AzureChat {
+    type Provider = AzureExt;
 }
 
-impl ExtensionOptions for AzureOptions {
-    type Ext = AzureExt;
+/// OpenAI's [`LOGIT_BIAS`](openai::LOGIT_BIAS) on Azure.
+pub const LOGIT_BIAS: BoundMapOpt<AzureExt, u32, i32> = openai::LOGIT_BIAS.on();
+/// OpenAI's [`PREDICTION`](openai::PREDICTION) on Azure.
+pub const PREDICTION: BoundOpt<AzureExt, Prediction> = openai::PREDICTION.on();
+/// OpenAI's [`LOGPROBS`](openai::LOGPROBS) on Azure.
+pub const LOGPROBS: BoundOpt<AzureExt, bool> = openai::LOGPROBS.on();
+/// OpenAI's [`chat::TOP_LOGPROBS`](openai::chat::TOP_LOGPROBS) on Azure.
+pub const TOP_LOGPROBS: BoundOpt<AzureExt, u8> = openai::chat::TOP_LOGPROBS.on();
+/// OpenAI's [`FREQUENCY_PENALTY`](openai::FREQUENCY_PENALTY) on Azure.
+pub const FREQUENCY_PENALTY: BoundOpt<AzureExt, f64> = openai::FREQUENCY_PENALTY.on();
+/// OpenAI's [`PRESENCE_PENALTY`](openai::PRESENCE_PENALTY) on Azure.
+pub const PRESENCE_PENALTY: BoundOpt<AzureExt, f64> = openai::PRESENCE_PENALTY.on();
+/// OpenAI's [`MODALITIES`](openai::MODALITIES) on Azure.
+pub const MODALITIES: BoundOpt<AzureExt, Vec<Modality>> = openai::MODALITIES.on();
+/// OpenAI's [`AUDIO`](openai::AUDIO) on Azure.
+pub const AUDIO: BoundOpt<AzureExt, AudioOutput> = openai::AUDIO.on();
+/// OpenAI's [`WEB_SEARCH_OPTIONS`](openai::WEB_SEARCH_OPTIONS) on Azure.
+pub const WEB_SEARCH_OPTIONS: BoundOpt<AzureExt, WebSearchOptions> =
+    openai::WEB_SEARCH_OPTIONS.on();
+
+/// `data_sources`: the data sources the model answers from
+/// (<https://learn.microsoft.com/en-us/azure/ai-foundry/openai/references/on-your-data>),
+/// each sent as given.
+pub const DATA_SOURCES: Opt<AzureChat, Vec<Value>> = Opt::new(AzureChat(()), &["data_sources"]);
+
+impl Supports<OpenAiReply> for AzureExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// Azure OpenAI's Chat reply fields. Each is `None` when the reply lacks
-/// it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AzureExtras {
-    /// The service tier that served the request.
-    pub service_tier: Option<String>,
-    /// The backend configuration's fingerprint.
-    pub system_fingerprint: Option<String>,
-    /// Prompt token details.
-    pub prompt_tokens_details: Option<PromptTokensDetails>,
-    /// Completion token details.
-    pub completion_tokens_details: Option<CompletionTokensDetails>,
-    /// The content filter's verdicts on the prompt, one per prompt.
-    pub prompt_filter_results: Option<Vec<Value>>,
-    /// The content filter's verdict on the first choice.
-    pub content_filter_results: Option<Value>,
-}
+/// Azure OpenAI's reply keys: OpenAI's bound to [`AzureExt`], and Azure's
+/// content filter verdicts. [`SERVICE_TIER`](reply::SERVICE_TIER) reads on
+/// Chat and Responses replies; the others read on Chat alone.
+pub mod reply {
+    use serde_json::Value;
 
-impl ReplyExtras for AzureExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            service_tier: reply_field(raw, "/service_tier")?,
-            system_fingerprint: reply_field(raw, "/system_fingerprint")?,
-            prompt_tokens_details: reply_field(raw, "/usage/prompt_tokens_details")?,
-            completion_tokens_details: reply_field(raw, "/usage/completion_tokens_details")?,
-            prompt_filter_results: reply_field(raw, "/prompt_filter_results")?,
-            content_filter_results: reply_field(raw, "/choices/0/content_filter_results")?,
-        })
-    }
+    use super::{AzureChat, AzureExt};
+    use crate::completion::{BoundExtra, Extra};
+    use crate::providers::openai::extension::reply as openai;
+    use crate::providers::openai::extension::{CompletionTokensDetails, PromptTokensDetails};
+
+    /// OpenAI's [`SERVICE_TIER`](openai::SERVICE_TIER) on Azure.
+    pub const SERVICE_TIER: BoundExtra<AzureExt, String> = openai::SERVICE_TIER.on();
+    /// OpenAI's [`SYSTEM_FINGERPRINT`](openai::SYSTEM_FINGERPRINT) on Azure.
+    pub const SYSTEM_FINGERPRINT: BoundExtra<AzureExt, String> = openai::SYSTEM_FINGERPRINT.on();
+    /// OpenAI's [`PROMPT_TOKENS_DETAILS`](openai::PROMPT_TOKENS_DETAILS) on
+    /// Azure.
+    pub const PROMPT_TOKENS_DETAILS: BoundExtra<AzureExt, PromptTokensDetails> =
+        openai::PROMPT_TOKENS_DETAILS.on();
+    /// OpenAI's [`COMPLETION_TOKENS_DETAILS`](openai::COMPLETION_TOKENS_DETAILS)
+    /// on Azure.
+    pub const COMPLETION_TOKENS_DETAILS: BoundExtra<AzureExt, CompletionTokensDetails> =
+        openai::COMPLETION_TOKENS_DETAILS.on();
+    /// `prompt_filter_results`: the content filter's verdicts on the
+    /// prompt, one per prompt.
+    pub const PROMPT_FILTER_RESULTS: Extra<AzureChat, Vec<Value>> =
+        Extra::new(AzureChat(()), &["prompt_filter_results"]);
+    /// The first choice's `content_filter_results`: the content filter's
+    /// verdict on it.
+    pub const CONTENT_FILTER_RESULTS: Extra<AzureChat, Value> =
+        Extra::new(AzureChat(()), &["choices", "0", "content_filter_results"]);
 }
 
 #[cfg(test)]

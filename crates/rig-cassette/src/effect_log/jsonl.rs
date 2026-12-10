@@ -66,8 +66,7 @@ use std::sync::{Arc, OnceLock};
 
 use rig_core::completion::{CompletionRequest, Message};
 use rig_core::effect::{EffectId, EffectKind, EffectRecord, EffectRow};
-use rig_core::json_utils::remove_preserving_order;
-use rig_core::redact;
+use rig_core::json_utils::{from_value, remove_preserving_order};
 use rig_memory::Files;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -84,8 +83,6 @@ pub const SESSION_EFFECT_LOG: &str = "effects.jsonl";
 pub struct Writer {
     store: Arc<dyn Files>,
     name: String,
-    /// The header last appended, to tell whether the next one changed.
-    given: Option<LogHeader>,
     /// What a reader knows after the file's lines: `None` until they are
     /// read and after a failed append, so it never holds what the file
     /// lacks.
@@ -106,15 +103,13 @@ impl Writer {
         Self {
             store,
             name: name.into(),
-            given: None,
             known: None,
         }
     }
 
     /// Appends `records`, after a header line with what `header` adds to
-    /// the file's when it differs from the last one appended, with every
-    /// secret in their strings redacted ([`redact::json_text`]).
-    /// Writes nothing when it has no records: a header alone waits for the
+    /// the file's when it differs from the last one appended. Writes
+    /// nothing when it has no records: a header alone waits for the
     /// first record it describes, so a session that never made one leaves
     /// no file.
     ///
@@ -132,34 +127,28 @@ impl Writer {
             return Ok(());
         }
         let mut known = self.fold()?;
-        let header_due = self.given.as_ref() != Some(header);
+        // A line the file does not end is ended first, never continued.
         let mut lines = Vec::new();
-        if header_due {
+        if known.unterminated {
+            lines.push(b'\n');
+        }
+        if known.given.as_ref() != Some(header) {
             let delta = delta(&known.header, header);
             if !known.has_lines || delta != LogHeader::default() {
                 serde_json::to_writer(&mut lines, &HeaderLine { header: &delta })?;
                 lines.push(b'\n');
                 merge(&mut known.header, delta);
             }
+            known.given = Some(header.clone());
         }
         for record in records {
             Self::encode(&mut known, record, &mut lines)?;
             known.highest = known.highest.max(Some(record.id));
             lines.push(b'\n');
         }
-        // No key reaches the disk: every string written is redacted, and
-        // lines without a secret are not copied.
-        let redacted = std::str::from_utf8(&lines).map(redact::json_text);
-        let lines = match redacted {
-            Ok(Cow::Owned(redacted)) => redacted.into_bytes(),
-            _ => lines,
-        };
         self.store.append_file(&self.name, &lines)?;
-        known.has_lines = true;
+        (known.has_lines, known.unterminated) = (true, false);
         self.known = Some(known);
-        if header_due {
-            self.given = Some(header.clone());
-        }
         Ok(())
     }
 
@@ -181,7 +170,10 @@ impl Writer {
         match self.known.take() {
             Some(known) => Ok(known),
             None => match self.store.read_file(&self.name) {
-                Ok(bytes) => Known::of(&bytes[..]),
+                Ok(bytes) => Known::of(&bytes[..]).map(|known| Known {
+                    unterminated: bytes.last().is_some_and(|last| *last != b'\n'),
+                    ..known
+                }),
                 Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(Known::default()),
                 Err(failure) => Err(failure),
             },
@@ -337,6 +329,11 @@ struct Known {
     highest: Option<EffectId>,
     /// Whether there is a line that is not blank.
     has_lines: bool,
+    /// Whether the file's last line has no `\n`, such as one torn by a crash.
+    unterminated: bool,
+    /// The header this writer last appended, to tell whether the next one
+    /// changed; `None` after a reading of the file, which may lack it.
+    given: Option<LogHeader>,
 }
 
 /// A completion request's history and tools as JSON text.
@@ -505,7 +502,7 @@ impl Known {
         self.has_lines = true;
         let value: Value = serde_json::from_str(line)?;
         if value.get("header").is_some() {
-            let HeaderLine { header } = serde_json::from_value::<HeaderLine<LogHeader>>(value)?;
+            let HeaderLine { header } = from_value::<HeaderLine<LogHeader>>(&value)?;
             merge(&mut self.header, header);
             return Ok(None);
         }
@@ -513,7 +510,7 @@ impl Known {
             self.note(&value, None, None)?;
             return Ok(Some(value));
         }
-        let (record, texts) = self.restore(serde_json::from_value(value)?, whole)?;
+        let (record, texts) = self.restore(from_value(&value)?, whole)?;
         self.note(&record, Some(texts), None)?;
         Ok(Some(record))
     }
@@ -658,7 +655,7 @@ impl Known {
                 remove_preserving_order(item, "content");
             }
         }
-        (!ids.is_empty()).then(|| (ids, Value::Object(fields)))
+        (!ids.is_empty()).then_some((ids, Value::Object(fields)))
     }
 
     /// `message`, written without the content of its tool results that
@@ -961,7 +958,7 @@ pub fn read_from(lines: impl BufRead) -> io::Result<EffectLog> {
     let mut records = Vec::new();
     for line in lines.lines() {
         if let Some(record) = known.line(&line?, true)? {
-            records.push(serde_json::from_value(record)?);
+            records.push(from_value(&record)?);
         }
     }
     Ok(EffectLog {
@@ -1021,12 +1018,13 @@ pub fn read_outcomes_from(lines: impl BufRead) -> io::Result<Vec<EffectRecord>> 
         }
         let mut record: Value = serde_json::from_str(&line)?;
         if record.get("header").is_some() {
+            let _: HeaderLine<LogHeader> = from_value(&record)?;
             continue;
         }
         if record.get("after").is_some() {
             let DeltaLine {
                 id, record: held, ..
-            } = serde_json::from_value::<DeltaLine<Value>>(record)?;
+            } = from_value::<DeltaLine<Value>>(&record)?;
             record = held;
             if let Some(fields) = record.as_object_mut() {
                 fields.insert("id".to_owned(), serde_json::to_value(id)?);
@@ -1040,7 +1038,7 @@ pub fn read_outcomes_from(lines: impl BufRead) -> io::Result<Vec<EffectRecord>> 
             request.insert("chat_history".to_owned(), Value::Array(Vec::new()));
             request.insert("tools".to_owned(), Value::Array(Vec::new()));
         }
-        records.push(serde_json::from_value(record)?);
+        records.push(from_value(&record)?);
     }
     Ok(records)
 }
@@ -1071,13 +1069,17 @@ fn delta(merged: &LogHeader, header: &LogHeader) -> LogHeader {
             .map(|(key, family)| (key.clone(), *family))
             .collect()
     };
+    fn diff_map<K: Ord + Clone, V: PartialEq + Clone>(
+        new: &BTreeMap<K, V>,
+        old: &BTreeMap<K, V>,
+    ) -> BTreeMap<K, V> {
+        new.iter()
+            .filter(|(k, v)| old.get(*k) != Some(*v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
     LogHeader {
-        stream_errors: header
-            .stream_errors
-            .iter()
-            .filter(|(id, errors)| merged.stream_errors.get(*id) != Some(*errors))
-            .map(|(id, errors)| (*id, errors.clone()))
-            .collect(),
+        stream_errors: diff_map(&header.stream_errors, &merged.stream_errors),
         run_spec: header
             .run_spec
             .filter(|spec| merged.run_spec != Some(*spec)),
@@ -1094,12 +1096,7 @@ fn delta(merged: &LogHeader, header: &LogHeader) -> LogHeader {
             header.hooks.clone()
         },
         required: unknown(&header.required, &merged.required),
-        programs: header
-            .programs
-            .iter()
-            .filter(|(scope, program)| merged.programs.get(*scope) != Some(*program))
-            .map(|(scope, program)| (scope.clone(), program.clone()))
-            .collect(),
+        programs: diff_map(&header.programs, &merged.programs),
     }
 }
 

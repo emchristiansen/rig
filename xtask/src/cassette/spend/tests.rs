@@ -32,6 +32,14 @@ fn usage_is_read_from_every_provider_shape() {
     assert_eq!(usage(r#"{"text":"no usage"}"#), None);
 }
 
+#[test]
+fn an_anthropic_stream_bills_its_start_input_and_final_output() {
+    let stream = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n";
+    assert_eq!(usage(stream), Some((107, 42)));
+    let zero = stream.replace("\"output_tokens\":42", "\"output_tokens\":0");
+    assert_eq!(usage(&zero), Some((107, 0)), "a reported zero is kept");
+}
+
 fn cassette(request: &str, response: &str) -> String {
     format!(
         "when:\n  path: /v1/chat/completions\n  body: '{request}'\nthen:\n  status: 200\n  body: '{response}'\n"
@@ -101,4 +109,26 @@ fn failed_attempts_cost_at_least_the_floor_and_unrun_ones_nothing() {
     );
     assert_eq!(per_provider["ollama"], 0.0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_one_hour_cache_write_costs_twice_an_input_token() {
+    // Anthropic's list price: a five-minute write is 1.25 input tokens, a
+    // one-hour write 2.
+    assert_eq!(
+        usage(
+            r#"{"usage":{"cache_creation":{"ephemeral_1h_input_tokens":4,"ephemeral_5m_input_tokens":8},"cache_creation_input_tokens":12,"input_tokens":3,"output_tokens":6}}"#
+        ),
+        Some((3 + 4 * 2 + 10, 6))
+    );
+}
+
+#[test]
+fn a_cache_write_reported_only_in_the_breakdown_is_counted() {
+    assert_eq!(
+        usage(
+            r#"{"usage":{"cache_creation":{"ephemeral_1h_input_tokens":4,"ephemeral_5m_input_tokens":8},"input_tokens":3,"output_tokens":6}}"#
+        ),
+        Some((3 + 4 * 2 + 10, 6))
+    );
 }

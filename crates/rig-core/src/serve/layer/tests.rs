@@ -26,8 +26,6 @@ struct Echo {
 }
 
 impl Serve for Echo {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("echo"),
@@ -55,8 +53,6 @@ impl Serve for Echo {
 struct Streamer;
 
 impl Serve for Streamer {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("streamer"),
@@ -138,31 +134,30 @@ struct Tapped {
     patched: Mutex<Vec<EffectKind>>,
 }
 
-impl super::super::Observe for Arc<Tapped> {
-    fn origin(&mut self, _origin: &crate::message::Origin) {}
-    fn outcome(&mut self, outcome: Result<Answered, ErrorReport>) {
-        self.outcomes.lock().expect("outcomes").push(outcome);
+impl crate::serve::Recorder for Tapped {
+    fn handlers(&self, _: Vec<HandlerDescriptor>) {}
+    fn begin(&self, _: EffectId, _: HandlerKey, _: EffectKind, _: crate::serve::DispatchContext) {}
+    fn discard(&self, _: EffectId) {
+        self.discarded.fetch_add(1, Ordering::SeqCst);
     }
-
+    fn patch(&self, _: EffectId, kind: EffectKind) {
+        self.patched.lock().expect("patched").push(kind);
+    }
     fn keep_events(&self) -> bool {
         true
     }
-
-    fn event(&mut self, event: &Item<StreamEvent>) {
+    fn event(&self, _: EffectId, event: &Item<StreamEvent>) {
         self.events.lock().expect("events").push(event.clone());
     }
-
-    fn discard(&mut self, _: &str) {
-        self.discarded.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn patch(&mut self, kind: &EffectKind) {
-        self.patched.lock().expect("patched").push(kind.clone());
+    fn origin(&self, _: EffectId, _: &crate::message::Origin) {}
+    fn tool_output(&self, _: EffectId, _: crate::tool::ToolResultContext) {}
+    fn resolve(&self, _: EffectId, outcome: Result<Answered, ErrorReport>) {
+        self.outcomes.lock().expect("outcomes").push(outcome);
     }
 }
 
 fn tapped(dispatch: Dispatch, tapped: &Arc<Tapped>) -> Dispatch {
-    dispatch.with_observer(Box::new(Arc::clone(tapped)))
+    dispatch.recorded_by(Arc::clone(tapped) as Arc<dyn crate::serve::Recorder + Send + Sync>)
 }
 
 fn echo() -> (ErasedHandler, Arc<AtomicUsize>) {
@@ -439,8 +434,6 @@ async fn tool_argument_patches_keep_the_bound_target_and_reach_inner_policy() {
 struct Independent;
 
 impl Serve for Independent {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("independent"),
@@ -481,4 +474,24 @@ fn a_footprint_passes_through_every_wrapper() {
     );
     let (echo, _) = echo();
     assert_eq!(wrapped(echo).footprint(&kind), None);
+}
+
+/// A layer's denial reaches a tool call as a refusal, not a failure, and
+/// stays final; a permission error a layer did not decide stays an error.
+#[tokio::test]
+async fn a_layer_denial_is_a_refused_tool_call() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (echo, served) = echo();
+    let policy = Policy {
+        before: Box::new(|_| BeforeServe::deny("not on this path")),
+        ..Policy::observing("guard", &seen)
+    };
+    let (outcome, _) = unary(&echo.layered(policy), custom(json!(1))).await;
+    let report = outcome.expect_err("denied");
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+    assert!(!report.retryable);
+    let result = crate::tool::ToolResult::failed(report.into());
+    assert!(result.is_refused(), "{result:?}");
+    let fault = ErrorReport::new(ErrorKind::Denied, "the file is read-only");
+    assert!(!crate::tool::ToolResult::failed(fault.into()).is_refused());
 }

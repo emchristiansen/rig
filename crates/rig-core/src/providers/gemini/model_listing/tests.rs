@@ -1,5 +1,6 @@
 use super::*;
 use crate::providers::gemini::GeminiConfig;
+use crate::wire::{Decoder, WireEvent, WireFrame};
 
 #[test]
 fn parse_models_page_reports_missing_model_id_when_name_is_omitted() {
@@ -47,31 +48,33 @@ fn parse_models_page_returns_parse_error_when_entry_has_no_usable_id() {
 }
 
 /// The path and query are what the recorded cassette
-/// `crates/rig-cassette/fixtures/cassettes/gemini/models/list_models_smoke.yaml` matches on —
-/// `pageSize=1000` then `key` — so their exact shape is load-bearing, the
-/// same reason `list_models_path` is pinned above.
+/// `crates/rig-cassette/fixtures/cassettes/gemini/models/list_models_smoke.yaml` matches on, so
+/// their exact shape is load-bearing, the same reason `list_models_path` is
+/// pinned above.
 #[test]
-fn models_sends_the_credential_as_the_last_query_pair() {
-    let encoded = Models::new(GeminiConfig::new("test-key"))
-        .encode(None, Mode::Unary)
-        .expect("the request encodes");
+fn models_sends_the_recorded_path_and_query() {
+    let encoded = Models {
+        provider: GeminiConfig::new("test-key"),
+    }
+    .encode(None, Mode::Unary)
+    .expect("the request encodes");
     let request = &encoded.request;
 
     assert_eq!(encoded.framing, Framing::Whole);
     assert_eq!(encoded.request_id_header, None);
     assert_eq!(request.method(), http::Method::GET);
     assert_eq!(request.uri().path(), "/v1beta/models");
-    assert_eq!(request.uri().query(), Some("pageSize=1000&key=test-key"));
-    assert!(request.headers().get("x-goog-api-key").is_none());
+    assert_eq!(request.uri().query(), Some("pageSize=1000"));
 }
 
-/// The Interactions API reaches the same endpoint with the credential in a
-/// header instead, and must not also leak it into the query.
+/// The listing sends the credential as a header only.
 #[test]
-fn interactions_models_sends_the_credential_as_a_header_only() {
-    let encoded = InteractionsModels::new(GeminiConfig::new("test-key"))
-        .encode(None, Mode::Unary)
-        .expect("the request encodes");
+fn models_sends_the_credential_as_a_header_only() {
+    let encoded = Models {
+        provider: GeminiConfig::new("test-key"),
+    }
+    .encode(None, Mode::Unary)
+    .expect("the request encodes");
     let request = &encoded.request;
 
     assert_eq!(encoded.framing, Framing::Whole);
@@ -95,7 +98,9 @@ fn a_paged_listing_folds_in_order_and_follows_the_cursor() {
     const PAGE_ONE: &str = r#"{"models":[{"description":"Stable version of Gemini 2.5 Flash, our mid-size multimodal model that supports up to 1 million tokens, released in June of 2025.","displayName":"Gemini 2.5 Flash","inputTokenLimit":1048576,"maxTemperature":2,"name":"models/gemini-2.5-flash","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens","createCachedContent","batchGenerateContent"],"temperature":1,"thinking":true,"topK":64,"topP":0.95,"version":"001"},{"description":"Stable release (June 17th, 2025) of Gemini 2.5 Pro","displayName":"Gemini 2.5 Pro","inputTokenLimit":1048576,"maxTemperature":2,"name":"models/gemini-2.5-pro","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens","createCachedContent","batchGenerateContent"],"temperature":1,"thinking":true,"topK":64,"topP":0.95,"version":"2.5"}],"nextPageToken":"page-two"}"#;
     const PAGE_TWO: &str = r#"{"models":[{"displayName":"Gemini 2.5 Flash-Lite","inputTokenLimit":1048576,"name":"models/gemini-2.5-flash-lite","outputTokenLimit":65536}]}"#;
 
-    let wire = Models::new(GeminiConfig::new("test-key"));
+    let wire = Models {
+        provider: GeminiConfig::new("test-key"),
+    };
     let page = |page: &str| {
         let page = crate::test_utils::decode_reply(
             &wire,
@@ -105,7 +110,7 @@ fn a_paged_listing_folds_in_order_and_follows_the_cursor() {
             serde_json::Value::Null,
         )
         .expect("the recorded page decodes");
-        let ids: Vec<_> = page.models.iter().map(|model| model.id.clone()).collect();
+        let ids: Vec<_> = page.data.iter().map(|model| model.id.clone()).collect();
         (ids, page.next)
     };
 
@@ -118,7 +123,7 @@ fn a_paged_listing_folds_in_order_and_follows_the_cursor() {
     assert_eq!(continuation.uri().path(), "/v1beta/models");
     assert_eq!(
         continuation.uri().query(),
-        Some("pageSize=1000&pageToken=page-two&key=test-key"),
+        Some("pageSize=1000&pageToken=page-two"),
     );
 
     let (second, next) = page(PAGE_TWO);
@@ -133,4 +138,14 @@ fn a_paged_listing_folds_in_order_and_follows_the_cursor() {
         ],
     );
     assert!(next.is_none(), "a page naming no cursor ends the listing");
+}
+
+/// A page with a number no `Value` holds is corrupt, not a known page.
+#[test]
+fn a_page_with_an_unreadable_number_is_corrupt() {
+    let frame = WireFrame::Text(r#"{"models":[],"extra":1e400}"#.to_owned());
+    assert!(matches!(
+        models_decoder().classify(frame),
+        WireEvent::Corrupt(_)
+    ));
 }

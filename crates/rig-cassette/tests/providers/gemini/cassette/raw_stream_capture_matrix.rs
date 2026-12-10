@@ -1,44 +1,22 @@
-//! Feature matrix for raw provider response capture on the Gemini REST
+//! Raw provider response capture on the Gemini REST
 //! (`streamGenerateContent?alt=sse`) streaming seam.
 //!
-//! # The feature
+//! Raw capture is always on: the GenerateContent reassembler rebuilds, from
+//! the stream's chunks, the `generateContent` body the same turn has unary
+//! (parts joined, the last finish, usage and ids), and the driver puts it on
+//! the terminal [`rig::completion::CompletionResponse::raw`].
 //!
-//! Raw capture is always on: the GenerateContent reassembler rebuilds the
-//! `generateContent` body the same turn has unary from the stream's chunks
-//! (parts joined, the last finish, usage and ids) and the driver puts it
-//! onto the terminal [`rig::completion::CompletionResponse::raw`]. There is
-//! no opt-in and nothing about it reaches the wire.
-//!
-//! # Matrix
-//!
-//! `expected` is what the caller observes on the terminal record. Every
-//! recorded cell re-derives its premise from its own fixture bytes after the
-//! wrapper returns: the recorded stream must end with a frame carrying
-//! `usageMetadata` and a natural `finishReason`, or the terminal it asserts on
-//! is not the one this matrix is about.
-//!
-//! | # | Cell | Dimension | expected | Status |
-//! |---|------|-----------|----------|--------|
-//! | 3 | `raw_terminal_keeps_stop_on_forced_function_call` | forced tool call (`ToolChoice::Specific`), streamed | terminal `raw` is the unary document; raw `finishReason` spelled `"STOP"` and `finishMessage` == wire while the normalized terminal reports `ToolCalls`; raw carries the streamed `functionCall`; the typed extras equal the unary recording's | recorded |
-//!
-//! Every cell is recorded: `GEMINI_API_KEY` was available and the seam under
-//! test is the plain `streamGenerateContent` route.
-//!
-//! Usage is cumulative per chunk and `finishReason` arrives on the last
-//! content frame, so the "wire" side of each premise is the last frame that
-//! carries `usageMetadata`, read with the same `data:` framing the streaming
-//! tests use.
-//!
-//! Cell 3 is the tool-turn twin: Gemini spells a call-only turn's finish
-//! `"STOP"` on the wire and the decoder reconciles the terminal to
-//! `ToolCalls` from the tool call it saw, so this is the one place the
-//! terminal `raw` and the normalized terminal legitimately disagree — `raw`
-//! must keep the wire spelling and the terminal must report the upgrade.
+//! On a forced tool call Gemini spells the finish `"STOP"` on the wire and
+//! the decoder reconciles the terminal to `ToolCalls`, so this is the one
+//! place `raw` and the normalized terminal legitimately disagree: `raw`
+//! keeps the wire spelling. Every cell re-derives its premise from the last
+//! fixture frame carrying `usageMetadata`, which must also carry a natural
+//! `finishReason`.
 
 use futures::StreamExt;
 use rig::completion::FinishReason;
 use rig::message::{AssistantContent, ToolCall, ToolChoice};
-use rig::providers::gemini::extension::GeminiExt;
+use rig::providers::gemini::extension::reply;
 use rig::streaming::Item;
 use rig::streaming::StreamEvent;
 use rig::tool::Tool;
@@ -239,25 +217,53 @@ async fn raw_terminal_keeps_stop_on_forced_function_call() {
 
     // The typed extras read the streamed document as they read the unary
     // recording of the same prompt; only the minted response id differs.
-    let extras = |raw: Value| {
+    let on = |raw: Value| {
         let mut response = terminal.clone();
         response.raw = raw;
         response
-            .extras::<GeminiExt>()
-            .expect("a Gemini API reply has Gemini extras")
-            .expect("the document holds the extras' shape")
     };
-    let streamed = extras(raw.clone());
-    let mut unary = extras(crate::cassettes::recorded_json_response(
+    let fields = |response: &rig::completion::CompletionResponse| {
+        let text = [
+            reply::MODEL_VERSION,
+            reply::SERVICE_TIER,
+            reply::FINISH_MESSAGE,
+        ]
+        .map(|key| response.extra(key).expect("the field reads"));
+        let details = [
+            reply::PROMPT_TOKENS_DETAILS,
+            reply::CACHE_TOKENS_DETAILS,
+            reply::CANDIDATES_TOKENS_DETAILS,
+            reply::TOOL_USE_PROMPT_TOKENS_DETAILS,
+        ]
+        .map(|key| response.extra(key).expect("the field reads"));
+        (
+            text,
+            details,
+            response
+                .extra(reply::SAFETY_RATINGS)
+                .expect("the field reads"),
+            response
+                .extra(reply::AVG_LOGPROBS)
+                .expect("the field reads"),
+        )
+    };
+    let streamed = on(raw.clone());
+    let unary = on(crate::cassettes::recorded_json_response(
         PROVIDER,
         "raw_capture_matrix/raw_exposes_forced_function_call",
     ));
-    assert_eq!(streamed.response_id.as_deref(), terminal.response_id());
     assert_eq!(
-        streamed.finish_message.as_deref(),
+        streamed
+            .extra(reply::RESPONSE_ID)
+            .expect("the field reads")
+            .as_deref(),
+        terminal.response_id()
+    );
+    let [_, service_tier, finish_message] = &fields(&streamed).0;
+    assert_eq!(
+        finish_message.as_deref(),
         Some("Model generated function call(s).")
     );
-    assert_eq!(streamed.service_tier.as_deref(), Some("standard"));
-    unary.response_id = streamed.response_id.clone();
-    assert_eq!(streamed, unary);
+    assert_eq!(service_tier.as_deref(), Some("standard"));
+    assert_eq!(fields(&streamed), fields(&unary));
 }

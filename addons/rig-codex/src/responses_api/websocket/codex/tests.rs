@@ -31,7 +31,7 @@ fn provider() -> OpenAIConfig {
 
 /// Codex settings over `provider`, with no caller identity.
 fn anonymous_wire(provider: OpenAIConfig) -> CodexResponses {
-    CodexResponses::new(Responses::new(provider, chatgpt::GPT_5_3_CODEX))
+    CodexResponses::new(Responses::new(provider, "gpt-5.3-codex"))
         .expect("the ChatGPT dialect speaks the Codex contract")
 }
 
@@ -101,7 +101,7 @@ fn response(response_id: &str, status: ResponseStatus) -> CompletionResponse {
         incomplete_details: None,
         instructions: None,
         max_output_tokens: None,
-        model: chatgpt::GPT_5_3_CODEX.to_string(),
+        model: "gpt-5.3-codex".to_string(),
         usage: Some(ResponsesUsage {
             input_tokens: 1,
             input_tokens_details: None,
@@ -1755,7 +1755,7 @@ fn response_event(kind: &str, response_id: &str, status: &str) -> String {
             "object": "response",
             "created_at": 0,
             "status": status,
-            "model": chatgpt::GPT_5_3_CODEX,
+            "model": "gpt-5.3-codex",
             "output": [],
         },
     })
@@ -1840,7 +1840,7 @@ async fn a_session_runs_a_full_turn_a_delta_a_keepalive_and_closes() {
     let sent = script.sent_json();
     let frame = sent.first().expect("one frame");
     assert_eq!(frame["type"], "response.create");
-    assert_eq!(frame["model"], chatgpt::GPT_5_3_CODEX);
+    assert_eq!(frame["model"], "gpt-5.3-codex");
     assert_eq!(frame["stream"], true);
     assert_eq!(frame["store"], false);
     assert_eq!(frame["instructions"], "be brief");

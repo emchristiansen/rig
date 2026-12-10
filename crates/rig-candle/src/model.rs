@@ -34,28 +34,26 @@ use crate::generation::{
 #[cfg(test)]
 use crate::generation::{
     IncrementalTextDecoder, effective_generation, effective_output_limit, max_tokens_to_usize,
-    next_cache_position, recent_tokens, sampling,
+    recent_tokens, sampling,
 };
 #[cfg(test)]
 use crate::loader::*;
 use crate::loader::{LoadedModel, load_gguf_model, load_model_with_family};
 #[cfg(test)]
-use crate::profile::{ArtifactFormat, LoaderBackend, definition_for};
+use crate::profile::{ArtifactFormat, definition_for};
 #[cfg(test)]
 use crate::profile::{BEGIN_OF_TEXT, END_HEADER, END_OF_TURN, IM_END, IM_START, START_HEADER};
 use crate::profile::{ConversationProtocol, ModelArchitecture, Quantization};
-use crate::runtime::CancellationSignal;
+#[cfg(all(test, not(target_family = "wasm")))]
+use crate::runtime::STREAM_CHANNEL_CAPACITY;
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::runtime::TestControl;
 #[cfg(not(target_family = "wasm"))]
-use crate::runtime::{CancelOnDrop, ReceiverStream, acquire_concurrency};
+use crate::runtime::{CancelOnDrop, Sender, spawn_stream};
+use crate::runtime::{CancellationSignal, ConcurrencyGate};
 use crate::types::*;
 #[cfg(test)]
 use crate::validation::*;
-
-const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 1;
-#[cfg(not(target_family = "wasm"))]
-const STREAM_CHANNEL_CAPACITY: usize = 8;
 
 /// Cloneable CPU completion model sharing validated, loaded weights.
 /// Each inference owns its cache and sampler.
@@ -118,7 +116,7 @@ impl CandleModel {
             source: ModelSource::Owned(artifacts),
             family: None,
             generation: GenerationConfig::default(),
-            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            max_concurrent_requests: ConcurrencyGate::DEFAULT_LIMIT,
         }
     }
 
@@ -132,7 +130,7 @@ impl CandleModel {
             source: ModelSource::BorrowedGguf(data),
             family: None,
             generation: GenerationConfig::default(),
-            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            max_concurrent_requests: ConcurrencyGate::DEFAULT_LIMIT,
         }
     }
 
@@ -217,7 +215,10 @@ impl<'a> CandleModelBuilder<'a> {
     /// Sets the maximum number of native inference requests admitted concurrently.
     ///
     /// The default is one to avoid CPU oversubscription and concurrent KV-cache
-    /// memory spikes. WASM inference is synchronous and does not use this limit.
+    /// memory spikes. Accepted values are `1..=tokio::sync::Semaphore::MAX_PERMITS`
+    /// on native targets, or any non-zero value on WASM (where inference is
+    /// synchronous and does not enforce a semaphore limit). [`Self::build`] returns
+    /// [`CandleError::InvalidConcurrencyLimit`] otherwise.
     pub fn max_concurrent_requests(mut self, max_concurrent_requests: usize) -> Self {
         self.max_concurrent_requests = max_concurrent_requests;
         self
@@ -226,22 +227,14 @@ impl<'a> CandleModelBuilder<'a> {
     /// Validates all artifacts and loads model tensors onto the CPU.
     pub fn build(self) -> Result<CandleModel, CandleError> {
         validate_generation(&self.generation, None)?;
-        if self.max_concurrent_requests == 0 {
-            return Err(CandleError::InvalidConcurrencyLimit);
-        }
+        let concurrency = ConcurrencyGate::new(self.max_concurrent_requests)?;
         let loaded = match self.source {
-            ModelSource::Owned(artifacts) => load_model_with_family(
-                artifacts,
-                self.family,
-                self.generation,
-                self.max_concurrent_requests,
-            )?,
-            ModelSource::BorrowedGguf(data) => load_gguf_model(
-                data,
-                self.family,
-                self.generation,
-                self.max_concurrent_requests,
-            )?,
+            ModelSource::Owned(artifacts) => {
+                load_model_with_family(artifacts, self.family, self.generation, concurrency)?
+            }
+            ModelSource::BorrowedGguf(data) => {
+                load_gguf_model(data, self.family, self.generation, concurrency)?
+            }
         };
         Ok(CandleModel {
             state: Arc::new(loaded),
@@ -282,14 +275,11 @@ fn render_prompt_for(
 }
 
 #[cfg(not(target_family = "wasm"))]
-type CandleStreamItem = Result<GenerationEvent, ProviderError>;
-
-#[cfg(not(target_family = "wasm"))]
 fn stream_infer(
     loaded: &LoadedModel,
     request: &CandleRequest,
     cancellation: &CancellationSignal,
-    sender: &tokio::sync::mpsc::Sender<CandleStreamItem>,
+    sender: &Sender<GenerationEvent>,
 ) -> Result<(), CandleError> {
     let response = stream_generate(loaded, request, cancellation, |event| {
         #[cfg(test)]
@@ -367,7 +357,7 @@ impl rig_core::wire::Wire for Generation {
     type Payload = CandleRequest;
     type Frame = CandleFrame;
     type Event = CandleFrame;
-    type Decoder<'id> = CandleAdapter<'id>;
+    type Decoder = CandleAdapter;
     type Reassembler = CandleDocument;
 
     fn describe(&self) -> rig_core::wire::Descriptor<'_> {
@@ -403,8 +393,8 @@ impl rig_core::wire::Wire for Generation {
         Ok(CandleRequest { request, params })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        CandleAdapter::default()
+    fn decoder(&self) -> Self::Decoder {
+        CandleAdapter
     }
 }
 
@@ -528,11 +518,9 @@ impl rig_core::wire::document::Reassemble<CandleFrame> for CandleDocument {
 /// reply is truncated. Local generation has no provider items: every block
 /// is canonical.
 #[derive(Default)]
-pub struct CandleAdapter<'id> {
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
-}
+pub struct CandleAdapter;
 
-impl<'id> rig_core::wire::Decoder<'id, Completion, CandleFrame> for CandleAdapter<'id> {
+impl rig_core::wire::Decoder<Completion, CandleFrame> for CandleAdapter {
     type Event = CandleFrame;
 
     fn classify(&self, frame: CandleFrame) -> WireEvent<Self::Event> {
@@ -542,7 +530,7 @@ impl<'id> rig_core::wire::Decoder<'id, Completion, CandleFrame> for CandleAdapte
     fn decode(
         &mut self,
         frame: CandleFrame,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         let event = match frame {
             CandleFrame::Event(event) => event,
@@ -617,9 +605,8 @@ impl Transport<Generation> for CandleModel {
         let mode = exchange.mode;
         // A closed admission controller refuses before anything runs, as
         // opening a completion or a stream always has.
-        #[cfg(not(target_family = "wasm"))]
-        if self.state.concurrency.is_closed() {
-            return Opening::failed(CandleError::ConcurrencyControllerClosed.into());
+        if let Err(error) = self.state.concurrency.check_open() {
+            return Opening::failed(error.into());
         }
         let model = self.clone();
         Opening::new(async move {
@@ -652,10 +639,10 @@ impl CandleModel {
         #[cfg(not(target_family = "wasm"))]
         {
             let cancellation = CancellationSignal::default();
-            let mut cancel_on_drop = CancelOnDrop::new(cancellation.clone());
-            let permit = acquire_concurrency(Arc::clone(&loaded.concurrency)).await?;
+            let _cancel_on_drop = CancelOnDrop(cancellation.clone());
+            let permit = loaded.concurrency.acquire().await?;
             let loaded = Arc::clone(loaded);
-            let result = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let result = loaded
                     .runtime
                     .device()
@@ -664,9 +651,8 @@ impl CandleModel {
                 result
             })
             .await
-            .map_err(|error| CandleError::BlockingTaskJoin(error.to_string()));
-            cancel_on_drop.disarm();
-            result?.map_err(ProviderError::from)
+            .map_err(|error| CandleError::BlockingTaskJoin(error.to_string()))?
+            .map_err(ProviderError::from)
         }
 
         #[cfg(target_family = "wasm")]
@@ -688,31 +674,20 @@ impl CandleModel {
 
         #[cfg(not(target_family = "wasm"))]
         {
-            let cancellation = CancellationSignal::default();
-            let mut cancel_on_drop = CancelOnDrop::new(cancellation.clone());
-            let permit = acquire_concurrency(Arc::clone(&loaded.concurrency)).await?;
+            let permit = loaded.concurrency.acquire().await?;
             let loaded = Arc::clone(loaded);
-            let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
-            let producer_sender = sender.clone();
-            let producer_cancellation = cancellation.clone();
-            let task = tokio::task::spawn_blocking(move || {
-                let result = loaded.runtime.device().with_context(|| {
-                    stream_infer(&loaded, &request, &producer_cancellation, &producer_sender)
-                });
-                if let Err(error) = result {
-                    let _ = producer_sender.blocking_send(Err(error.into()));
-                }
-                drop(permit);
-            });
-            tokio::spawn(async move {
-                if let Err(error) = task.await {
-                    let error = CandleError::BlockingTaskJoin(error.to_string());
-                    let _ = sender.send(Err(error.into())).await;
-                }
-            });
-            // Dropping the receiver signals cancellation.
-            cancel_on_drop.disarm();
-            Ok(Box::pin(ReceiverStream::new(receiver, cancellation)))
+            Ok(Box::pin(spawn_stream(
+                permit,
+                move |cancellation, sender| {
+                    let result = loaded
+                        .runtime
+                        .device()
+                        .with_context(|| stream_infer(&loaded, &request, cancellation, sender));
+                    if let Err(error) = result {
+                        let _ = sender.blocking_send(Err(error.into()));
+                    }
+                },
+            )))
         }
 
         #[cfg(target_family = "wasm")]

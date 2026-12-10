@@ -12,7 +12,7 @@ fn openai() -> Responses {
 fn chatgpt_wire() -> Responses {
     Responses::new(
         OpenAIConfig::with_key(&chatgpt::DIALECT, ACCESS_TOKEN).with_account_id("acct-123"),
-        chatgpt::GPT_5_3_CODEX,
+        "gpt-5.3-codex",
     )
 }
 
@@ -228,7 +228,7 @@ fn the_credential_stamp_is_the_dialects_own() {
 
     let mut keyless = Responses::new(
         OpenAIConfig::with_key(&chatgpt::DIALECT, ""),
-        chatgpt::GPT_5_3_CODEX,
+        "gpt-5.3-codex",
     );
     keyless.provider.auth = Auth::OptionalBearer;
     let mut headers = HeaderMap::new();

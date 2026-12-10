@@ -16,7 +16,7 @@ use super::{CacheRetention, OnUnsupported, UnsupportedOption};
 use crate::completion::provider_options::SHARED;
 use crate::completion::{CompletionRequest, ReplayTarget};
 use crate::error::EncodeError;
-use crate::json_utils::remove_preserving_order;
+use crate::json_utils::{deep_merge, remove_preserving_order};
 use crate::providers::openai::wire::BodyRewrite;
 use crate::wire::Body;
 
@@ -88,6 +88,15 @@ impl FinalBody {
     /// When the body is not a `T`.
     pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
         // Read in place: a `Value` of the body would copy the whole history.
+        // A body holding an integer beyond u64 or i64 is read as
+        // `json_utils::from_value` reads it.
+        if self
+            .fields
+            .values()
+            .any(crate::json_utils::holds_wide_integer)
+        {
+            return crate::json_utils::from_value(&Value::Object(self.fields.clone()));
+        }
         let fields = self.fields.iter().map(|(key, value)| (key.as_str(), value));
         T::deserialize(serde::de::value::MapDeserializer::new(fields))
     }
@@ -178,6 +187,12 @@ pub enum Rewrite {
     /// For rig's own crates; not covered by semver.
     #[doc(hidden)]
     ChatDialect(BodyRewrite),
+    /// The Hugging Face router: `model` suffixed with the sub-provider it
+    /// selects.
+    ///
+    /// For rig's own crates; not covered by semver.
+    #[doc(hidden)]
+    RouterProvider(crate::providers::openai::wire::SubRoute),
     /// Gemini `cachedContent`: each raw `cachedContent`/`cached_content`
     /// handle, then the wire's own, checked against the body. The
     /// GenerateContent wires that name it also read a raw
@@ -587,8 +602,8 @@ struct ProviderLayer {
 
 /// The entry of `request`'s provider options named by `target`'s provider:
 /// its [`SHARED`] section, then the section named by `target`'s API, merged.
-/// A section for another route is skipped. Each set field the entry's
-/// typed options refuse for `target` is taken out and listed.
+/// A section for another route is skipped. Each set field `target` refuses
+/// ([`ReplayTarget::refused_fields`]) is taken out and listed.
 fn provider_layer(target: &dyn ReplayTarget, request: &CompletionRequest) -> ProviderLayer {
     let provider = target.provider();
     let api = target.api();
@@ -605,7 +620,7 @@ fn provider_layer(target: &dyn ReplayTarget, request: &CompletionRequest) -> Pro
             continue;
         };
         if name == SHARED {
-            deep_merge(&mut layer.fields, section.clone());
+            deep_merge(&mut layer.fields, section);
         } else if name == api.as_str() {
             route = Some(section);
         } else {
@@ -618,9 +633,9 @@ fn provider_layer(target: &dyn ReplayTarget, request: &CompletionRequest) -> Pro
         }
     }
     if let Some(route) = route {
-        deep_merge(&mut layer.fields, route.clone());
+        deep_merge(&mut layer.fields, route);
     }
-    for (field, reason) in request.provider_options.refusals(provider, target, request) {
+    for (field, reason) in target.refused_fields(request, &layer.fields) {
         layer.refuse(target, request, field, reason);
     }
     layer
@@ -644,9 +659,10 @@ impl ProviderLayer {
         let in_route = request
             .provider_options
             .sections(target.provider())
-            .and_then(|sections| sections.get(api.as_str()))
-            .and_then(Value::as_object)
-            .is_some_and(|route| route.contains_key(field));
+            .is_some_and(|sections| {
+                let route = sections.get(api.as_str());
+                route.and_then(|route| route.get(field)).is_some()
+            });
         let section = if in_route { api.as_str() } else { SHARED };
         self.refused.push(Refused {
             field,
@@ -656,10 +672,8 @@ impl ProviderLayer {
     }
 }
 
-/// The error of provider options [`ProviderOptions::set`] stored without
-/// sections, as an encode error.
-///
-/// [`ProviderOptions::set`]: crate::completion::ProviderOptions::set
+/// The error of a provider option that did not serialize, as an encode
+/// error.
 fn unserialized(request: &CompletionRequest) -> Result<(), EncodeError> {
     match request.provider_options.failure() {
         Some(error) => Err(EncodeError::request(error.clone())),
@@ -716,19 +730,6 @@ fn placed(raw: Map<String, Value>, raw_at: RawAt) -> Map<String, Value> {
                 tracing::warn!("{warning}");
             }
             Map::new()
-        }
-    }
-}
-
-/// Merge `upper` into `body`: objects key by key, recursively; any other
-/// value, `null` and arrays included, replaces.
-pub(crate) fn deep_merge(body: &mut Map<String, Value>, upper: Map<String, Value>) {
-    for (key, value) in upper {
-        match (body.get_mut(&key), value) {
-            (Some(Value::Object(lower)), Value::Object(upper)) => deep_merge(lower, upper),
-            (_, value) => {
-                body.insert(key, value);
-            }
         }
     }
 }
@@ -952,6 +953,9 @@ fn apply(
         }
         Rewrite::ChatDialect(kind) => {
             crate::providers::openai::wire::chat::rewrite_body(*kind, body)?;
+        }
+        Rewrite::RouterProvider(route) => {
+            crate::providers::openai::wire::chat::select_router_provider(route, body)?;
         }
         Rewrite::GeminiCachedContent(handle) => {
             for name in handles.iter().chain(handle) {

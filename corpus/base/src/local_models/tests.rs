@@ -297,7 +297,7 @@ fn observe(stub: &mut Stub) -> Result<Seen, String> {
 
     say(&mut app, &wakes, agent, "hello again", 2);
     let failed_after_stop = match app.world().resource::<Ended>().0.as_slice() {
-        [_, TurnOutcome::Failed(why)] => Some(why.clone()),
+        [_, TurnOutcome::Failed(why)] => Some(why.to_string()),
         _ => None,
     };
     Ok(Seen {
@@ -311,7 +311,4 @@ fn observe(stub: &mut Stub) -> Result<Seen, String> {
     })
 }
 
-#[test]
-fn stages_are_ordered_with_the_defaults() {
-    rig_defaults_test_support::assert_stages_ordered(LocalModelsPlugin);
-}
+rig_defaults_test_support::stages_ordered_test!(LocalModelsPlugin);

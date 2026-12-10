@@ -28,6 +28,7 @@ pub fn families(log: &EffectLog) -> Vec<EffectFamily> {
 pub const EVENT_SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type":"string"},"category":{"type":"string"},"summary":{"type":"string"}},"required":["title","category","summary"]}"#;
 
 /// Parse the fixed event schema used by structured-output corpus cells.
+#[cfg(feature = "full")]
 pub fn event_schema() -> schemars::Schema {
     serde_json::from_str(EVENT_SCHEMA).expect("the schema literal is a schema")
 }
@@ -173,6 +174,13 @@ pub fn golden_effects(name: &str, log: &EffectLog) {
     );
 }
 
+/// Retry feedback issued by [`RetryUnknownTool`] for an unknown tool call.
+pub fn retry_feedback(tool_name: &str) -> rig_agent::run::InvalidToolCallAction {
+    rig_agent::run::InvalidToolCallAction::Retry {
+        feedback: format!("there is no tool named {tool_name}; use add"),
+    }
+}
+
 /// The corpus's recovery hook: an unknown tool is retried once with
 /// feedback. A hook is program, not record — the effect-log header names
 /// it by type, so every producer that records a recovery and the
@@ -185,19 +193,17 @@ impl rig_agent::agent::AgentHook for RetryUnknownTool {
         _ctx: &rig_agent::agent::HookContext,
         context: &rig_agent::agent::InvalidToolCallContext,
     ) -> Option<rig_agent::agent::InvalidToolCallAction> {
-        Some(rig_agent::agent::InvalidToolCallAction::Retry {
-            feedback: format!("there is no tool named {}; use add", context.tool_name),
-        })
+        Some(retry_feedback(&context.tool_name))
     }
 }
 
 // ---------------------------------------------------------------------------
 // The hook matrix's hooks (Matrix B, `crates/rig-cassette/tests/providers/anthropic/cassette/
 // corpus_hooks.rs`, `crates/rig-cassette/tests/corpus_hooks.rs`). Hooks are
-// program: the header names each by type, and the rig-cassette replay
-// defines a type of the same name making the same decision. Every hook is
-// stateless, so its decision is a function of the event alone (the
-// header cannot tell two hooks of one type with different state apart).
+// program: the header names each by type, and `crates/rig-cassette/tests/corpus/mod.rs`
+// imports these types directly. Every hook is stateless, so its decision is a
+// function of the event alone (the header cannot tell two hooks of one type
+// with different state apart).
 
 /// Fixed pirate instruction used by preamble-patching cells.
 pub const PIRATE_PREAMBLE: &str = "You are a pirate. Answer in one short sentence.";
@@ -213,6 +219,8 @@ pub const DONE_FEEDBACK: &str = "End your answer with the word DONE.";
 pub const LOOKUP_ARGS: &str = r#"{"x":1,"y":2}"#;
 /// Handler key of the corpus's registered add tool.
 pub const LOOKUP_KEY: &str = "golden/tool:add#0";
+/// Model route selected by the routing corpus hooks.
+pub const ROUTE: &str = "fast";
 
 /// Opts into observing every dispatch family; decides nothing.
 pub struct ObserveEverything;
@@ -363,7 +371,11 @@ impl rig_agent::agent::AgentHook for LookupBeforeRun {
         _event: rig_agent::agent::RunStart<'_>,
     ) -> rig_agent::agent::RunStartAction {
         let tool = ctx
-            .tool(&rig_core::effect::HandlerKey::from(LOOKUP_KEY))
+            .bind(
+                &rig_core::effect::Key::<rig_core::effect::ToolCallRequest>::new_unchecked(
+                    rig_core::effect::HandlerKey::from(LOOKUP_KEY),
+                ),
+            )
             .expect("the run's bus serves add");
         let answer = tool
             .dispatch(rig_core::effect::ToolCallRequest {
@@ -388,7 +400,7 @@ impl rig_agent::agent::AgentHook for RouteAfterFirstTurn {
         event: rig_agent::agent::ModelSelection<'_>,
     ) -> rig_agent::agent::ModelSelectionAction {
         if event.previous_model.is_some() {
-            rig_agent::agent::ModelSelectionAction::select("fast")
+            rig_agent::agent::ModelSelectionAction::select(ROUTE)
         } else {
             rig_agent::agent::ModelSelectionAction::continue_run()
         }
@@ -539,11 +551,6 @@ pub async fn tool_index(
     .index(model)
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("init error")]
-/// Initialization error type for the retrievable arithmetic tools.
-pub struct NoInit;
-
 macro_rules! retrievable_operation {
     ($name:ident, $tool_name:literal, $description:literal, $embedding_doc:literal, $op:expr) => {
         #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -575,13 +582,7 @@ macro_rules! retrievable_operation {
         }
 
         impl rig_core::tool::ToolEmbedding for $name {
-            type InitError = NoInit;
             type Context = ();
-            type State = ();
-
-            fn init(_state: Self::State, _context: Self::Context) -> Result<Self, Self::InitError> {
-                Ok(Self)
-            }
 
             fn embedding_docs(&self) -> Vec<String> {
                 vec![$embedding_doc.into()]
@@ -900,8 +901,6 @@ impl rig_core::effect::CustomEffect for Note {
 pub struct NoteTaker;
 
 impl rig_core::serve::Serve for NoteTaker {
-    type Family = rig_core::effect::family::Custom<Note>;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::HandlerKey::from(NOTE_KEY),
@@ -942,8 +941,14 @@ impl rig_core::serve::Serve for NoteTaker {
     }
 }
 
-fn note_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Note>> {
+/// Typed handler key for the host's [`Note`] service.
+pub fn note_key() -> rig_core::effect::Key<Note> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(NOTE_KEY))
+}
+
+/// Typed handler key for the host's embedding model.
+pub fn embed_key() -> rig_core::effect::Key<rig_core::effect::EmbedInputs> {
+    rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(EMBED_KEY))
 }
 
 /// Dispatch a note from a hook, asserting the host acknowledged it.
@@ -1069,9 +1074,7 @@ impl rig_agent::agent::AgentHook for EmbedPrompt {
         ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::RunStart<'_>,
     ) -> rig_agent::agent::RunStartAction {
-        let key: rig_core::effect::Key<rig_core::effect::family::Embed> =
-            rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(EMBED_KEY));
-        let host = ctx.bind(&key).expect("the host serves embeddings");
+        let host = ctx.bind(&embed_key()).expect("the host serves embeddings");
         let text = event.prompt.rag_text().expect("a text prompt");
         let outputs = host
             .dispatch(rig_core::effect::EmbedInputs::Texts(vec![text]))
@@ -1134,14 +1137,20 @@ macro_rules! patch_hook {
         $(#[$doc])*
         pub struct $name;
 
+        impl $name {
+            /// Request patch produced by this hook on `turn`, if any.
+            pub fn patch($turn: usize) -> Option<rig_agent::agent::RequestPatch> {
+                $patch
+            }
+        }
+
         impl rig_agent::agent::AgentHook for $name {
             async fn on_completion_call(
                 &self,
                 _ctx: &rig_agent::agent::HookContext,
                 event: rig_agent::agent::CompletionCallEvent<'_>,
             ) -> rig_agent::agent::CompletionCallAction {
-                let $turn = event.turn;
-                match $patch {
+                match Self::patch(event.turn) {
                     Some(patch) => rig_agent::agent::CompletionCallAction::patch(patch),
                     None => rig_agent::agent::CompletionCallAction::Continue,
                 }
@@ -1153,12 +1162,15 @@ macro_rules! patch_hook {
 patch_hook!(
     /// `tool_choice: Required` on the first turn only.
     PatchToolChoiceRequiredFirst,
-    |turn| (turn == 1).then(|| rig_agent::agent::RequestPatch::new().tool_choice(rig_core::message::ToolChoice::Required))
+    |turn| (turn == 1).then(|| rig_agent::agent::RequestPatch::new()
+        .tool_choice(rig_core::message::ToolChoice::Required))
 );
 patch_hook!(
     /// `tool_choice: None` on the second turn only.
     PatchToolChoiceNoneSecond,
-    |turn| (turn == 2).then(|| rig_agent::agent::RequestPatch::new().tool_choice(rig_core::message::ToolChoice::None))
+    |turn| (turn == 2)
+        .then(|| rig_agent::agent::RequestPatch::new()
+            .tool_choice(rig_core::message::ToolChoice::None))
 );
 patch_hook!(
     /// A context document on every turn.
@@ -1176,7 +1188,9 @@ patch_hook!(
     |turn| (turn == 2).then(|| {
         rig_agent::agent::RequestPatch::new()
             .temperature(1.0)
-            .additional_params(serde_json::json!({ "thinking": { "type": "enabled", "budget_tokens": 1024 } }))
+            .additional_params(
+                serde_json::json!({ "thinking": { "type": "enabled", "budget_tokens": 1024 } }),
+            )
     })
 );
 patch_hook!(
@@ -1187,7 +1201,8 @@ patch_hook!(
 patch_hook!(
     /// No tools advertised on the second turn.
     PatchActiveToolsNoneSecond,
-    |turn| (turn == 2).then(|| rig_agent::agent::RequestPatch::new().active_tools(Vec::<String>::new()))
+    |turn| (turn == 2)
+        .then(|| rig_agent::agent::RequestPatch::new().active_tools(Vec::<String>::new()))
 );
 patch_hook!(
     /// A prior exchange as the first turn's history.
@@ -1200,6 +1215,34 @@ patch_hook!(
     })
 );
 
+/// Wire-specific thinking patch on the second turn, keeping the header name
+/// `PatchThinkingSecond` shared with [`PatchThinkingSecond`].
+pub struct PatchThinkingSecondWith(pub fn() -> serde_json::Value);
+
+impl PatchThinkingSecondWith {
+    /// Request patch produced by this hook on `turn`, if any.
+    pub fn patch(&self, turn: usize) -> Option<rig_agent::agent::RequestPatch> {
+        (turn == 2).then(|| rig_agent::agent::RequestPatch::new().additional_params((self.0)()))
+    }
+}
+
+impl rig_agent::agent::AgentHook for PatchThinkingSecondWith {
+    fn name(&self) -> Option<String> {
+        Some("PatchThinkingSecond".to_owned())
+    }
+
+    async fn on_completion_call(
+        &self,
+        _ctx: &rig_agent::agent::HookContext,
+        event: rig_agent::agent::CompletionCallEvent<'_>,
+    ) -> rig_agent::agent::CompletionCallAction {
+        match self.patch(event.turn) {
+            Some(patch) => rig_agent::agent::CompletionCallAction::patch(patch),
+            None => rig_agent::agent::CompletionCallAction::Continue,
+        }
+    }
+}
+
 /// `on_model_select` → `Select("fast")` on the first turn (no model asked
 /// yet), `Continue` after: the reverse of `RouteAfterFirstTurn`.
 pub struct RouteOnFirstTurn;
@@ -1211,7 +1254,7 @@ impl rig_agent::agent::AgentHook for RouteOnFirstTurn {
         event: rig_agent::agent::ModelSelection<'_>,
     ) -> rig_agent::agent::ModelSelectionAction {
         if event.previous_model.is_none() {
-            rig_agent::agent::ModelSelectionAction::select("fast")
+            rig_agent::agent::ModelSelectionAction::select(ROUTE)
         } else {
             rig_agent::agent::ModelSelectionAction::continue_run()
         }
@@ -1315,6 +1358,22 @@ impl rig_core::driver::Transport<rig_core::driver::Local<rig_core::operation::Re
     }
 }
 
+/// Typed handler key for the host's reranker.
+pub fn rerank_key() -> rig_core::effect::Key<rig_core::operation::RerankRequest> {
+    rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(RERANK_KEY))
+}
+
+/// Fixed rerank request dispatched by [`RerankDocs`] for `query`.
+pub fn rerank_request(query: &str) -> rig_core::operation::RerankRequest {
+    rig_core::operation::RerankRequest {
+        query: query.to_owned(),
+        documents: RERANK_DOCUMENTS
+            .iter()
+            .map(|doc| (*doc).to_owned())
+            .collect(),
+    }
+}
+
 /// `on_run_start` → the prompt reranks two documents through the host's
 /// reranker.
 pub struct RerankDocs;
@@ -1325,18 +1384,10 @@ impl rig_agent::agent::AgentHook for RerankDocs {
         ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::RunStart<'_>,
     ) -> rig_agent::agent::RunStartAction {
-        let key: rig_core::effect::Key<rig_core::effect::family::Rerank> =
-            rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(RERANK_KEY));
-        let host = ctx.bind(&key).expect("the host serves reranking");
+        let host = ctx.bind(&rerank_key()).expect("the host serves reranking");
         let query = event.prompt.rag_text().expect("a text prompt");
         let ranked = host
-            .dispatch(rig_core::operation::RerankRequest {
-                query,
-                documents: RERANK_DOCUMENTS
-                    .iter()
-                    .map(|doc| (*doc).to_owned())
-                    .collect(),
-            })
+            .dispatch(rerank_request(&query))
             .await
             .expect("the host reranks");
         assert_eq!(ranked.results.len(), 2, "{ranked:?}");
@@ -1412,11 +1463,13 @@ impl rig_core::effect::CustomEffect for Hold {
     type Answer = NoteAck;
 }
 
-fn relay_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<RelayNote>> {
+/// Typed handler key for the host's [`RelayNote`] service.
+pub fn relay_key() -> rig_core::effect::Key<RelayNote> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(RELAY_KEY))
 }
 
-fn never_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Hold>> {
+/// Typed handler key for the host's never-answering [`Hold`] service.
+pub fn never_key() -> rig_core::effect::Key<Hold> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(NEVER_KEY))
 }
 
@@ -1534,8 +1587,6 @@ impl Lookup {
 }
 
 impl rig_core::serve::Serve for Lookup {
-    type Family = rig_core::effect::family::Tool;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::HandlerKey::from(NESTING_TOOL_KEY),
@@ -1590,8 +1641,6 @@ impl rig_core::serve::Serve for Lookup {
 pub struct Relay;
 
 impl rig_core::serve::Serve for Relay {
-    type Family = rig_core::effect::family::Custom<RelayNote>;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::HandlerKey::from(RELAY_KEY),
@@ -1642,8 +1691,6 @@ pub struct Never {
 }
 
 impl rig_core::serve::Serve for Never {
-    type Family = rig_core::effect::family::Custom<Hold>;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::HandlerKey::from(NEVER_KEY),
@@ -1682,7 +1729,7 @@ pub fn parent_positions(log: &EffectLog) -> Vec<Option<usize>> {
 // ---------------------------------------------------------------------------
 // Matrix P: the layers, hand-written `Intercept`s; Matrix T's `Denied`
 // cells. Program, not record: `crates/rig-cassette/tests/corpus/mod.rs`
-// holds the same types verbatim.
+// imports these types directly.
 
 /// First fixed argument replacement used by dispatch layers.
 pub const PATCHED_ARGS: &str = r#"{"x":40,"y":2}"#;
@@ -2065,8 +2112,24 @@ impl rig_core::effect::CustomEffect for Unserializable {
 /// Handler key used by the deliberately unserializable custom effect.
 pub const UNSERIALIZABLE_KEY: &str = "host/unserializable";
 
-fn unserializable_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Unserializable>> {
+/// Typed handler key for the deliberately unserializable custom effect.
+pub fn unserializable_key() -> rig_core::effect::Key<Unserializable> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(UNSERIALIZABLE_KEY))
+}
+
+/// Assert that `report` is the serialization failure returned for [`Unserializable`].
+fn assert_unserializable(report: &rig_core::error::ErrorReport) {
+    assert_eq!(
+        report.kind,
+        rig_core::error::ErrorKind::Request,
+        "{report:?}"
+    );
+    assert!(
+        report.message.contains("did not serialize")
+            && report.message.contains("refuses to serialize"),
+        "{}",
+        report.message
+    );
 }
 
 /// The host's handler for the kind: counts what reaches it (nothing
@@ -2077,8 +2140,6 @@ pub struct NeverAsked {
 }
 
 impl rig_core::serve::Serve for NeverAsked {
-    type Family = rig_core::effect::family::Custom<Unserializable>;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::HandlerKey::from(UNSERIALIZABLE_KEY),
@@ -2123,17 +2184,7 @@ impl rig_agent::agent::AgentHook for NoteUnserializableAtStart {
             .dispatch(Unserializable)
             .await
             .expect_err("no wire form, no dispatch");
-        assert_eq!(
-            report.kind,
-            rig_core::error::ErrorKind::Request,
-            "{report:?}"
-        );
-        assert!(
-            report.message.contains("did not serialize")
-                && report.message.contains("refuses to serialize"),
-            "{}",
-            report.message
-        );
+        assert_unserializable(&report);
         rig_agent::agent::RunStartAction::continue_run()
     }
 }

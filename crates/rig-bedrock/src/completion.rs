@@ -212,7 +212,7 @@ impl Wire for Converse {
     type Payload = ConverseRequest;
     type Frame = ConverseFrame;
     type Event = ConverseFrame;
-    type Decoder<'id> = StreamState;
+    type Decoder = StreamState;
     type Reassembler = crate::streaming::document::ConverseOutput;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -232,7 +232,7 @@ impl Wire for Converse {
         Ok(ConverseRequest { model, body })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         StreamState::default()
     }
 }
@@ -259,6 +259,18 @@ impl Converse {
     /// catalog does not list.
     pub fn spec(&self, model: &str) -> Option<&ModelSpec> {
         spec_in(&self.facts, model)
+    }
+}
+
+impl Converse {
+    /// Whether the spec `model` resolves to is a Claude row of rig's shipped
+    /// catalog, by that spec's own id. A stated family or bound facts cannot
+    /// make it one.
+    pub(crate) fn listed_claude(&self, model: &str) -> bool {
+        self.spec(model).is_some_and(|spec| {
+            Family::of(&spec.id) == Family::Claude
+                && spec_in(&ModelFacts::default(), &spec.id).is_some()
+        })
     }
 }
 
@@ -424,8 +436,9 @@ impl ReplayTarget for Converse {
         ]
     }
 
-    /// A hosted tool's use is a typed `toolUse`; its result is the
-    /// `toolResult` in the same turn. Converse rejects one without the other.
+    /// A hosted tool's use is a `toolUse` typed other than `tool_use`; its
+    /// result is the `toolResult` in the same turn. Converse rejects one
+    /// without the other.
     fn hosted_pair(&self, item: &Value) -> Option<(Pairing, String)> {
         let (side, body) = match item.get("toolUse") {
             Some(body) => (Pairing::Use, body),

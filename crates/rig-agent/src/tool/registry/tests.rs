@@ -1,4 +1,5 @@
 use super::*;
+use rig_core::effect::Answered;
 use rig_core::message::{ImageMediaType, ToolResultContent};
 use rig_core::tool::{ContextValue, ToolErrorKind, ToolOutput};
 
@@ -67,8 +68,6 @@ impl Tool for Echo {
 struct Silent;
 
 impl rig_core::serve::Serve for Silent {
-    type Family = family::Tool;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: tool_key("silent"),
@@ -97,8 +96,6 @@ impl rig_core::serve::Serve for Silent {
 struct Refusing;
 
 impl rig_core::serve::Serve for Refusing {
-    type Family = family::Tool;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: tool_key("refusing"),

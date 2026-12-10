@@ -26,8 +26,9 @@ More information about this crate can be found in the [crate documentation](http
 - 10+ vector store integrations, all under one singular unified interface
 - Full support for LLM completion and embedding workflows
 - Support for transcription, audio generation and image generation model capabilities
+- Live voice sessions with OpenAI Realtime, GPT Live and Gemini Live over a WebSocket, and with the first two over WebRTC: one request and event vocabulary (`live`), with audio in and out, a cut, and tool calls
 - Integrate LLMs in your app with minimal boilerplate
-- Full WASM compatibility (core library only)
+- Builds for browser WASM (`wasm32-unknown-unknown`); WASI is not supported
 
 ## Installation
 ```bash
@@ -50,7 +51,7 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 ```
 
 Cargo unifies features across dependencies. `rig-cassette` with `traffic`
-(and therefore `rig-traffic`) still enables both features. `rig-claude-cloak`,
+(and therefore `rig-traffic`) still enables both features.
 `rig-mcp-client` and `rig-mongodb` through BSON still enable `preserve_order`. These are
 application-level serde_json choices; Rig has no forwarding feature.
 
@@ -95,7 +96,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Note using `#[tokio::main]` requires you enable tokio's `macros` and `rt-multi-thread` features
 or just `full` to enable all features (`cargo add tokio --features macros,rt-multi-thread`).
 
-You can find more examples in the repository-level `examples/` directory. Many provider-specific examples now also live as ignored live integration tests under the repository-level `tests/providers` directory, organized by provider. When running those provider-backed tests, prefer provider-specific targets such as `cargo test -p rig --test openai -- --ignored --test-threads=1` to avoid rate-limiting. More detailed walkthroughs are regularly published on our Dev.to blog and added to Rig's official documentation at `docs.rig.rs`.
+You can find more examples in the repository-level `examples/` directory.
+Provider suites live under `crates/rig-cassette/tests/providers`, with live-only
+suites under `tests/providers`. Many provider-specific examples are ignored
+live integration tests in those suites. Run them with provider-specific targets
+such as `cargo test -p rig-cassette --features http,agent --test integration openai:: -- --ignored --test-threads=1`
+to avoid rate-limiting. More detailed walkthroughs are regularly published on
+our Dev.to blog and added to Rig's official documentation at [rig.rs/docs](https://rig.rs/docs).
 
 ## Integrations
 Rig supports the following LLM providers out of the box:
@@ -105,6 +112,7 @@ Rig supports the following LLM providers out of the box:
 - ChatGPT and GitHub Copilot auth-backed clients
 - Cohere
 - DeepSeek
+- Doubleword
 - Gemini
 - Groq
 - Hugging Face
@@ -133,7 +141,7 @@ ID callbacks accept closures that capture and mutate application state.
 Vector stores are available as separate companion-crates and as feature-gated modules on the root `rig` facade:
 
 ```toml
-rig = { version = "0.46.0", features = ["lancedb", "fastembed"] }
+rig = { version = "0.47.0", features = ["lancedb", "fastembed"] }
 ```
 
 - MongoDB: [`rig-mongodb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-mongodb)
@@ -284,68 +292,121 @@ retargeted by an invalid handle. A 403 or 404 on an existing handle maps to
 also indicate credential or quota problems. Cache creation does not apply this
 mapping, so authorization failures do not become recreation loops.
 
-## Provider observations
+## Live voice
 
-`observe::AdapterContext` carries a caller-owned operation identity and a
-`Witness` sink. Pass it separately from request data through
-`Model::call_observed(request, context)` or `Model::stream_observed(request,
-context)`; `Model::call` and `Model::stream` record nothing. Request builders
-and request literals contain only provider request data.
+`rig_core::live` is the vocabulary of a live voice session: an app sends
+`LiveRequest` (microphone audio, text, a cut, a tool result, a close) and reads
+`LiveEvent` (what was heard and said, a reply's audio as `AudioChunk`s placed in
+their reply, tool calls, how each reply ended, the provider's errors). Each
+provider is one machine that, on a wire with audio in its events, implements `Voice`:
+`providers::openai::realtime::Realtime`, `providers::openai::gpt_live::GptLive`
+and `providers::gemini::live::GeminiLive`. A `Session` runs a machine on a
+link; `link::socket::Sockets` opens one over a WebSocket backend, and the
+provider's configuration builds the handshake request.
 
-Bus-backed `ModelHandle::call_observed` and `ModelHandle::stream_observed`
-take the same context. `ModelAdapter` forwards `Dispatch::adapter_context`;
-explicit caller context takes precedence over Recorder/Observe context for
-that invocation, including through handler layers. It is never serialized into
-provider data or effect records and is not inherited by child calls.
+```rust,no_run
+use rig_core::link::socket::Sockets;
+use rig_core::live::{LiveEvent, LiveRequest, LiveSetup};
+use rig_core::providers::openai::{OpenAIConfig, realtime::Realtime};
+use rig_core::session::{Clock, Session};
 
-Clone the context for attempts of the same operation;
-use a distinct non-sensitive identity for another logical call.
-`for_host_attempt(subject, ordinal)` rebinds a host retry to its current
-dispatch subject while sharing the logical operation and HTTP send counter.
-Facts carry the optional host ordinal separately: multiple HTTP sends within
-one dispatch share its host ordinal. Already-running attempts keep their
-original subjects and ordinals. A changed logical request needs a new context.
+# async fn talk(backend: impl rig_core::ws_client::WebSocketClientExt) -> Result<(), Box<dyn std::error::Error>> {
+let (config, model) = (OpenAIConfig::from_env()?, "gpt-realtime-mini");
+let setup = LiveSetup { model: model.into(), instructions: "Be brief.".into(), ..LiveSetup::default() };
+let clock = web_time::Instant::now();
+let mut session = Session::open(Realtime::new(setup), &Sockets::new(backend), config.realtime_socket(model)?);
+while session.turn(&clock).await?.is_continue() {
+    while let Some(event) = session.event() {
+        match event {
+            // A request before `Ready` is refused, all but a close and a
+            // call's track frame: the setup is the first frame.
+            LiveEvent::Ready { .. } => {
+                drop(session.command(clock.now(), LiveRequest::Text("Say hello.".into()))?);
+            }
+            LiveEvent::Said { text, .. } => print!("{text}"),
+            LiveEvent::ReplyEnded { .. } => drop(session.command(clock.now(), LiveRequest::Close)?),
+            _ => {}
+        }
+    }
+}
+# Ok(())
+# }
+```
 
-The Gemini unary and SSE paths emit `Action::Adapter` facts for send, HTTP
-response status, provider metadata, error envelopes and closure through their
-shared drivers. Unary closure
-reports decoding, error or drop. SSE closure distinguishes terminal, EOF,
-partial frame, error and drop; recoverable corrupt frames are separate facts.
-Usage facts retain provider-reported optional counts even when decoding or
-normalization rejects a response. Each fact is a cumulative snapshot for its
-attempt: replace earlier snapshots instead of summing them, keep absent counts
-unknown, and do not add overlapping token categories to invent a total.
-Provider verdicts retain reported finish/block reasons and model versions;
-error-envelope fields remain separate from HTTP status and Rig retryability.
-Sparse verdict fields update only when present. Response IDs and allowlisted
-headers are bounded, scrubbed analysis data, excluded from semantic comparison.
-An ID-only payload attaches its latest ID to the next verdict or attempt
-closure without creating an empty semantic event. This also preserves the ID
-on error and consumer drop. Known request credentials are redacted before
-persistence; arbitrary response bodies and headers are not copied wholesale.
-Credential extraction includes URL userinfo and known query keys, including
-origin-form request URIs. Diagnostic comparisons account for percent escapes
-and control removal without rewriting safe diagnostic text. Hosts can reuse
-`observe::diagnostic_url_secrets` for endpoint configuration; its returned
-secrets must stay in memory and must never be persisted or logged.
-The normalized Gemini unary API closes after normalization, so an empty
-decoded response closes as an error; the raw API retains its decode boundary.
-Error closures also preserve the original typed error boundary before report
-conversion erases HTTP subtypes: request construction, provider response,
-response decoding, typed transport termination, or unknown. An opaque client
-error stays unknown; its message is never used to infer a boundary. This field
-does not change the error returned to the caller or its retryability.
-`ObservationLog::with_clock` optionally stamps individual facts with host elapsed
-time. Rig does not calculate run, handler or transport intervals. These stamps
-describe the executing environment, including replay, and do not establish live
-provider performance.
-Partial-frame facts count raw bytes after the last blank SSE delimiter without
-retaining their contents. Complete-frame counts include only frames passed to
-the adapter driver, excluding provider-recognized analysis-only frames (Gemini
-frames containing only a valid string `responseId`). Unknown, malformed and
-otherwise-empty frames still count. Corrupt-frame ordinals start at one using
-the same counting rule. `TransportEof`
-records body completeness independently: a provider terminal followed by
-an incomplete trailing frame retains both its terminal closure and partial
-EOF evidence. The context does not promise cross-execution identity. Response bodies and
-credentials are not copied into these boundary facts.
+A reply's audio can arrive faster than it plays: Realtime and Gemini Live
+send it ahead, GPT Live at the pace of speech. When the person speaks over a
+reply, the app drops what its player has queued and sends `LiveRequest::Cut`
+with how much was heard: the machine emits no more audio of that reply and
+announces no new tool call of it, and where the provider keeps what was said
+(Realtime) it is truncated there, item by item. The calls the reply made take
+no result if it has not ended. A cut after the reply's end changes none of
+its calls: those the end left waiting still wait, and those it retired take
+no result. Every end of a turn retires them on Gemini Live, the provider's
+cancelling on Realtime, no end on GPT Live. A transcript that comes for a cut
+reply before its end is still told as `Said`. GPT Live and Gemini Live
+interrupt their own reply and take no cut from the client; the event is
+`NotTruncated`. A reply owns its audio and its tool calls: audio and a tool
+call that come for a reply that was cut or ended are dropped, a tool result
+for a call that does not wait is `LiveError::UnknownCall`, and a session that
+would have to forget a reply in progress or a waiting call fails instead.
+The same names differ in reach by provider: GPT Live takes text only with a
+Responses backend, names no tool in its call, and reports no start of
+speech; Gemini Live reports the person only when it interrupts a reply. The
+examples in `examples/live_voice` speak a WAV file and write the answer to one.
+
+### Over WebRTC
+
+Realtime and GPT Live also run over a peer connection: the events on its
+data channel, the audio on its tracks. The machine is the same one, built
+for that wire, and what differs is where three things travel.
+
+```rust,ignore
+// Before: a WebSocket. The machine sends the setup and carries the audio.
+let machine = Realtime::new(setup);
+let session = Session::open(machine, &sockets, config.realtime_socket(model)?);
+
+// After: a call. The offer carries the setup, and the tracks carry the audio.
+let (machine, offered) = Realtime::for_call(setup, AudioFormat::pcm16(8_000));
+let exchange = async |offer| config.realtime_offer(&offered, offer)?.post(&http).await;
+let connection = rig_webrtc::WebRtc::new(socket, clock).label("oai-events").dial(exchange).await?;
+let session = Session::new(machine, connection.channel.opening());
+```
+
+- **The setup** goes with the offer (`OpenAIConfig::realtime_offer`,
+  `OpenAIConfig::live_offer`, posted with `live::Offer::post`), so the
+  machine sends none on the channel.
+- **The microphone** is the track the app sends on. `LiveRequest::Audio` is
+  refused on this wire.
+- **A reply's audio** is the track the app reads. A track names no reply,
+  so the app hands each decoded frame to the machine as
+  `LiveRequest::Track` and the machine places it by its own rule. Realtime
+  places it in the reply the provider said it plays (from its
+  `output_audio_buffer.started` until its stop, its clearing or the reply's
+  end), and holds back and counts (`held()`) a frame handed over outside any. GPT Live
+  places it in the reply whose sound it is: sound after silence begins a
+  reply, as a transcript or a delegation does, and silence between replies
+  is no reply's and is not counted. The events and the track are two
+  orderings with nothing between them: a frame still on its way when the
+  next reply begins may be placed in that one, so stop the lane the track
+  is read on when a reply is cut.
+
+On a Realtime call a reply ends at the provider's `response.done`. Where the
+provider still plays it at a `response.done` that does not cancel it, it
+ends when that playing stops, is cleared or gives way to the next reply's. A
+tool result goes at that end. A cut of the reply the provider plays has it
+drop the rest (`output_audio_buffer.clear`); the cut's `played` is not sent: the
+provider knows what it played, so it truncates its own record, and where it
+did is told as `Truncated` for a reply that was cut. A reply whose audio the
+provider cleared before it ended is cut from then: it ends as `Cut` whatever
+status the provider then reports, and its tool calls take no result.
+
+A server can attach a second connection to a Realtime call by the id of the
+offer's answer: `Session::open(Realtime::sideband(setup), &sockets,
+config.realtime_sideband(call_id)?)`. That machine sets the fields its setup
+holds and leaves the rest as the call has them, reads the call's events, and
+takes `Text`, `ToolResult` and `Close`. It hears and plays nothing: once it
+is ready, `Audio`, `Track`, `EndOfSpeech` and `Cut` are
+`LiveError::Unsupported` there, and `NotReady` before. A tool
+result one connection gave settles the call on the other, where a second
+result is `LiveError::UnknownCall`. The `*_webrtc` and `*_sideband` binaries
+of `examples/live_voice` run each.

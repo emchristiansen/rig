@@ -6,7 +6,7 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use rig_core::catalog::Catalog;
 use rig_core::completion::{CompletionRequest, ProviderCapabilities};
-use rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, family, model_key};
+use rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, model_key};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::{Message as ChatMessage, Origin as Made, ToolResultContent};
 use rig_core::operation::Finish;
@@ -63,8 +63,6 @@ struct Paced {
 }
 
 impl Serve for Paced {
-    type Family = family::Completion;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: model_key("test/paced"),
@@ -428,7 +426,4 @@ fn a_failed_stream_leaves_no_trace_of_its_early_calls() {
     assert!(!traced, "the conversation has no early call");
 }
 
-#[test]
-fn stages_are_ordered_with_the_defaults() {
-    rig_defaults_test_support::assert_stages_ordered(EarlyToolStartPlugin);
-}
+rig_defaults_test_support::stages_ordered_test!(EarlyToolStartPlugin);

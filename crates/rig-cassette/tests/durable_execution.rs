@@ -21,12 +21,14 @@ use std::{
 use rig_agent::handlers::{Handlers, ModelHandle, ToolHandle};
 use rig_agent::{
     AgentBuilder,
-    run::{AgentRun, AgentRunStep, ModelTurn, PendingToolCall, RunSpec, prepare_request},
+    run::{
+        AgentRun, AgentRunStep, ModelTurn, PendingToolCall, PreparedRequest, RunSpec,
+        prepare_request,
+    },
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_cassette::effect_log::{EffectLog, EffectLogRecorder, EffectLogReplayer};
 use rig_core::{
-    completion::CompletionRequest,
     effect::EffectFamily,
     test_utils::{MockCompletionModel, MockTurn},
 };
@@ -195,18 +197,19 @@ async fn drive_until_tool(scenario: Scenario, tools_before_stop: usize) -> (Agen
                 history,
                 turn,
             } => {
-                let prepared = prepare_request(
+                let PreparedRequest {
+                    request, policy, ..
+                } = prepare_request(
                     &spec,
                     &model.capabilities(),
+                    prompt,
                     &history,
                     catalog.definitions().to_vec(),
                     run.output_tool_name(),
                     None,
                 )
                 .expect("prepared");
-                run.advertise_tools(turn, prepared.tools.clone());
-                let policy = prepared.policy.clone();
-                let request = prepared.apply(CompletionRequest::new(prompt));
+                run.advertise_tools(turn, request.tools.clone());
                 let response = within(model.call(request)).await.expect("the model");
                 run.model_response(ModelTurn::new(
                     response.head(),
@@ -473,8 +476,6 @@ async fn a_hooks_decision_is_program_not_record() {
 struct Echo;
 
 impl rig_core::serve::Serve for Echo {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: "echo".into(),

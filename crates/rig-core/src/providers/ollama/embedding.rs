@@ -41,11 +41,8 @@ fn model_dimensions_from_identifier(identifier: &str) -> Option<usize> {
 pub struct EmbeddingResponse {
     pub model: String,
     pub embeddings: Vec<Vec<f64>>,
-    #[serde(default)]
     pub total_duration: Option<u64>,
-    #[serde(default)]
     pub load_duration: Option<u64>,
-    #[serde(default)]
     pub prompt_eval_count: Option<u64>,
 }
 
@@ -85,7 +82,7 @@ impl Wire for Embeddings {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = EmbeddingResponse;
-    type Decoder<'id> = DocumentDecoder<Embedding, Self::Event>;
+    type Decoder = DocumentDecoder<Embedding, Self::Event>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -104,7 +101,7 @@ impl Wire for Embeddings {
     }
 
     /// Decodes one `/api/embed` reply.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(
             |body| {
                 crate::providers::internal::wire::classify_marker_keyed_frame(body, &["embeddings"])

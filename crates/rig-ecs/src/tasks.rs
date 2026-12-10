@@ -1,5 +1,5 @@
 //! Work that runs off the main thread: a [`Running`] task on an entity
-//! becomes a [`Done`] component when it finishes, through one `poll_tasks`
+//! becomes a [`Done`] component when it finishes, through one `finish`
 //! system, so observers of that component carry on; on an effect, such as
 //! an open tool call, it becomes the effect's
 //! [`Outcome`](super::stage::Outcome) in
@@ -7,28 +7,37 @@
 //! such as a socket or a thread's channel, is a [`Running::stream`] whose
 //! every item becomes a [`Done`] on the entity, in order. Each finished
 //! task and each item also calls [`Wake`], so a loop that sleeps while
-//! nothing happens runs a frame for it.
+//! nothing happens runs a frame for it. A cancelled effect's task whose
+//! work asked to clean up runs on as [`Draining`] for a bounded time.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use async_channel::Receiver;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::QueryFilter;
 use bevy_tasks::futures::check_ready;
 use bevy_tasks::{ConditionalSend, ConditionalSendFuture, Task, TaskPool};
-use crossbeam_channel::Receiver;
+use bevy_time::DelayedCommandsExt;
 use futures::{Stream, StreamExt};
+use rig_core::tool::CancelScope;
 
-use super::stage::{self, Effect};
+use super::stage;
 
 /// Frames run right after a woken one (see [`run_settle_frames`]).
 const SETTLE_FRAMES: u32 = 4;
 
+/// The most items of a [`Running::stream`] that wait for a frame: a frame
+/// that falls behind holds the source back rather than growing memory.
+const STREAM_ITEMS: usize = 256;
+
 /// Wakes the app's loop from another thread: a finished call, a streamed
 /// fragment, terminal input or a signal. The runner that sleeps between
 /// frames inserts its own; the default does nothing, for a loop that never
-/// sleeps for long. A windowed app inserts its own too (rig-harness's
-/// PLUGINS.md, "A window").
+/// sleeps for long. A windowed app inserts its own too.
 ///
 /// A woken frame often leaves work for the next, such as a command's
 /// notice or a task that finished just after it woke the loop, so the
@@ -141,13 +150,14 @@ impl Running {
     /// socket's messages or a thread's channel: each item is inserted on
     /// the entity as a [`Done<T>`], in order, and wakes the loop; once the
     /// last one is in, `Running` is removed. Several items may come in one
-    /// frame, so a reader observes `Insert<Done<T>>`, which sees each.
+    /// frame, so a reader observes `Insert<Done<T>>`, which sees each. At
+    /// most 256 wait; the task waits for room before it reads the next.
     pub fn stream<T: Send + Sync + 'static>(
         pool: &TaskPool,
         wake: &Wake,
         items: impl Stream<Item = T> + ConditionalSend + 'static,
     ) -> Self {
-        let (sender, received) = crossbeam_channel::unbounded();
+        let (sender, received) = async_channel::bounded(STREAM_ITEMS);
         let wake = wake.clone();
         let task = pool.spawn(async move {
             let mut items = std::pin::pin!(items);
@@ -156,7 +166,7 @@ impl Running {
                     entity.insert(Done(item));
                 };
                 // Dropped with its entity: nothing reads the rest.
-                if sender.send(Box::new(insert) as Finish).is_err() {
+                if sender.send(Box::new(insert) as Finish).await.is_err() {
                     break;
                 }
                 wake.wake();
@@ -190,6 +200,22 @@ impl Running {
         matches!(self.0, Work::Stream { .. })
     }
 
+    /// Whether the task ended; its output, if any, is dropped, as are the
+    /// items a stream sent so far, so a full channel never holds it back.
+    fn ended(&mut self) -> bool {
+        match &mut self.0 {
+            Work::Task(task) => check_ready(task).is_some(),
+            Work::Stream { items, task } => {
+                // Only what came before this look, as in `finish`.
+                let came = items.len();
+                std::iter::from_fn(|| items.try_recv().ok())
+                    .take(came)
+                    .for_each(drop);
+                check_ready(task).is_some()
+            }
+        }
+    }
+
     /// Cancels the task, once awaited.
     pub(crate) async fn cancel(self) {
         match self.0 {
@@ -203,7 +229,10 @@ impl Running {
     }
 }
 
-/// A finished task's output, or a [`Running::stream`]'s latest item.
+/// A finished task's output, or a [`Running::stream`]'s latest item. On a
+/// hold or a plugin's own entity it moves no effect, so no stage runs for
+/// it: react with an `On<Insert<Done<T>>>` observer, such as one that
+/// releases the hold, not with a stage system.
 #[derive(Component)]
 pub struct Done<T: Send + Sync + 'static>(pub T);
 
@@ -213,29 +242,124 @@ impl<T: Send + Sync + 'static> From<T> for Done<T> {
     }
 }
 
+/// How long a cancelled task that holds a
+/// [`CleanupGuard`](rig_core::tool::CleanupGuard) may run on ([`Draining`]),
+/// on Bevy's clock.
+pub const DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// The task of an effect cancelled while its work held a
+/// [`CleanupGuard`](rig_core::tool::CleanupGuard), on an entity of its own:
+/// it is no effect and no agent's work, so its output and a stream's items
+/// are dropped and it holds no turn open. It is despawned, dropping the
+/// task, once the task ends, its work drops its last guard, [`DRAIN_GRACE`]
+/// passed, a later [`StopTurn`](super::agent::StopTurn) reaches its agent,
+/// or the app exits. The exit waits for it at most one second, and only
+/// while it holds its guard; on wasm, where the tasks run on the exiting
+/// thread, it polls it once.
+#[derive(Component)]
+pub struct Draining {
+    agent: Option<Entity>,
+    task: Running,
+    scope: CancelScope,
+}
+
+impl Draining {
+    /// The agent the cancelled effect worked for.
+    pub fn agent(&self) -> Option<Entity> {
+        self.agent
+    }
+}
+
+/// A task the app's exit waits for, until it is done or the exit's grace
+/// runs out.
+pub(crate) enum Leaving {
+    /// Cleaning up after its cancel, holding a guard of `CancelScope`: it
+    /// runs to its end, or is cancelled once it drops its last guard.
+    Cleaning(Running, CancelScope),
+    /// Being cancelled.
+    Cancelling(Pin<Box<dyn Future<Output = ()>>>),
+}
+
+impl Leaving {
+    /// `task`, cleaning up while `scope`, fired already, has a guard, else
+    /// cancelled.
+    pub(crate) fn new(task: Running, scope: Option<CancelScope>) -> Self {
+        match scope.filter(CancelScope::has_active_grace) {
+            Some(scope) => Self::Cleaning(task, scope),
+            None => Self::Cancelling(Box::pin(task.cancel())),
+        }
+    }
+
+    /// What is left of it after one poll; `None` once it is done.
+    pub(crate) fn poll(self) -> Option<Self> {
+        match self {
+            Self::Cleaning(mut task, scope) => match (task.ended(), scope.has_active_grace()) {
+                (true, _) => None,
+                (false, true) => Some(Self::Cleaning(task, scope)),
+                (false, false) => Self::new(task, None).poll(),
+            },
+            Self::Cancelling(mut cancel) => check_ready(&mut cancel)
+                .is_none()
+                .then_some(Self::Cancelling(cancel)),
+        }
+    }
+}
+
+impl From<Draining> for Leaving {
+    fn from(drain: Draining) -> Self {
+        Self::new(drain.task, Some(drain.scope))
+    }
+}
+
+/// Drops `task`, whose `scope` was just cancelled, unless its work holds a
+/// cleanup guard: then it drains on a new entity ([`Draining`]) until
+/// [`DRAIN_GRACE`] passed at most.
+pub(crate) fn drain_or_drop(
+    world: &mut World,
+    agent: Option<Entity>,
+    task: Running,
+    scope: CancelScope,
+) {
+    if !scope.has_active_grace() {
+        return;
+    }
+    let drain = world.spawn(Draining { agent, task, scope }).id();
+    world
+        .commands()
+        .delayed()
+        .duration(DRAIN_GRACE)
+        .queue(move |world: &mut World| {
+            if let Ok(drain) = world.get_entity_mut(drain) {
+                drain.despawn();
+            }
+        });
+}
+
+/// Despawns each [`Draining`] whose task ended or whose work dropped its
+/// last cleanup guard.
+pub(crate) fn poll_drains(mut drains: Query<(Entity, &mut Draining)>, mut commands: Commands) {
+    for (entity, mut drain) in &mut drains {
+        let drain = drain.bypass_change_detection();
+        if !drain.scope.has_active_grace() || drain.task.ended() {
+            commands.entity(entity).try_despawn();
+        }
+    }
+}
+
 /// The system polling running work, in `Update`: a system that reads what
 /// finished this frame runs after it.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PollTasks;
 
-/// Replaces each finished [`Running`] task with its output, but an
-/// effect's, which the kernel takes in [`Stage::Arrive`](stage::Stage::Arrive).
-pub(crate) fn poll_tasks(
-    tasks: Query<(Entity, &mut Running), Without<Effect>>,
-    commands: Commands,
-) {
-    finish(tasks, commands);
-}
-
-/// Replaces each finished effect's [`Running`] task with its outcome, in
-/// [`Stage::Arrive`](stage::Stage::Arrive).
-pub(crate) fn arrive(tasks: Query<(Entity, &mut Running), With<Effect>>, commands: Commands) {
-    finish(tasks, commands);
-}
-
 /// Replaces each finished task among `tasks` with its output, and puts a
-/// stream's items on its entity in order, removing it once it ended.
-fn finish<F: QueryFilter>(mut tasks: Query<(Entity, &mut Running), F>, mut commands: Commands) {
+/// stream's items on its entity in order, removing it once it ended. It
+/// runs twice: `finish::<Without<Effect>>` in `Update`, and for effects,
+/// whose output is their outcome, `finish::<With<Effect>>` in
+/// [`Stage::Arrive`](stage::Stage::Arrive).
+pub(crate) fn finish<F: QueryFilter>(
+    mut tasks: Query<(Entity, &mut Running), F>,
+    mut commands: Commands,
+) {
     for (entity, mut running) in &mut tasks {
         match &mut running.bypass_change_detection().0 {
             Work::Task(task) => {
@@ -244,10 +368,13 @@ fn finish<F: QueryFilter>(mut tasks: Query<(Entity, &mut Running), F>, mut comma
                 }
             }
             Work::Stream { items, task } => {
-                // Every item was sent before the task ended.
+                // Every item was sent before the task ended. Only what came
+                // before this look is taken, so a source that keeps sending
+                // never holds the frame.
                 let ended = check_ready(task).is_some();
+                let came = items.len();
                 let mut entity = commands.entity(entity);
-                for insert in items.try_iter() {
+                for insert in std::iter::from_fn(|| items.try_recv().ok()).take(came) {
                     entity.queue(insert);
                 }
                 if ended {
@@ -257,3 +384,6 @@ fn finish<F: QueryFilter>(mut tasks: Query<(Entity, &mut Running), F>, mut comma
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

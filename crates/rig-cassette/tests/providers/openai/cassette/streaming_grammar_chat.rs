@@ -5,7 +5,7 @@
 //! recorded wire traffic, not synthetic chunks.
 //!
 //! Re-record with:
-//! `RIG_PROVIDER_TEST_MODE=record OPENAI_API_KEY=... cargo test --test openai streaming_grammar_chat -- --test-threads=1`
+//! `RIG_PROVIDER_TEST_MODE=record OPENAI_API_KEY=... cargo test -p rig-cassette --all-features --test integration openai::cassette::streaming_grammar_chat -- --test-threads=1`
 //!
 //! Cassette IDs are scrub placeholders (`call_`/`chatcmpl-` prefixes are
 //! preserved); assertions derive expected IDs from the recorded turn and never
@@ -18,8 +18,6 @@ use rig::message::{AssistantContent, ToolCall};
 use rig::providers::openai;
 use rig::streaming::Item;
 use rig::streaming::StreamEvent;
-
-use rig::providers::openai::extension::{ChatOptions, OpenAiOptions};
 
 use super::super::support::with_openai_completions_cassette;
 use crate::support::{AlphaSignal, BetaSignal, TWO_TOOL_STREAM_PREAMBLE, TWO_TOOL_STREAM_PROMPT};
@@ -64,7 +62,7 @@ async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> StreamRun
 
     run.choice = response.choice.clone();
     // The shared lifecycle validator runs over every recorded turn this
-    // suite drains (#2258 C1).
+    // suite drains.
     rig_core::test_utils::streaming_conformance::assert_valid_event_stream(&raw_items, &run.choice);
     run.response = Some(response.clone());
     run
@@ -175,9 +173,8 @@ async fn logprobs_chunks_are_forward_compatible() {
         |client| async move {
             let model = client.chat(openai::GPT_4O);
             let request = CompletionRequest::new("Reply with one short sentence about tides.")
-                .provider_option(
-                    OpenAiOptions::new().chat(ChatOptions::new().logprobs(true).top_logprobs(2)),
-                );
+                .opt(rig::providers::openai::extension::LOGPROBS, true)
+                .opt(rig::providers::openai::extension::chat::TOP_LOGPROBS, 2);
             let run = drain_stream(model.stream(request).expect("stream should start")).await;
 
             assert_terminal(&run, FinishReason::Stop);

@@ -1,5 +1,5 @@
 [package]
-name = "rig-webrtc"
+name = "rig-live-webrtc"
 version.workspace = true
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 workspace = true
 
 [dependencies]
-rig-live = { path = "../rig-live", version = "0.46.0" }
+rig-live = { path = "../rig-live", version = "0.47.2" }
 thiserror = { workspace = true }
 
 # webrtc-rs is native-only: it binds UDP/TCP sockets on a tokio runtime.
@@ -33,10 +33,10 @@ webrtc = "=0.20.3"
 
 [dev-dependencies]
 anyhow = { workspace = true }
-rig-core = { path = "../../crates/rig-core", version = "0.46.0", default-features = false }
-rig-live = { path = "../rig-live", version = "0.46.0", features = ["websocket"] }
-rig-reqwest = { path = "../../crates/rig-reqwest", version = "0.46.0", default-features = false, features = ["rustls"] }
-rig-tungstenite = { path = "../../crates/rig-tungstenite", version = "0.46.0" }
+rig-core = { path = "../../crates/rig-core", version = "0.47.2", default-features = false }
+rig-live = { path = "../rig-live", version = "0.47.2", features = ["websocket"] }
+rig-reqwest = { path = "../../crates/rig-reqwest", version = "0.47.2", default-features = false, features = ["rustls"] }
+rig-tungstenite = { path = "../../crates/rig-tungstenite", version = "0.47.2" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

@@ -12,7 +12,7 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use common::{ANSWERER_SSRC, Seen, WAIT, answer, next_peer_event, next_seen};
-use rig_webrtc::{LivePeer, OPUS_PAYLOAD_TYPE, OpusPacket, PeerEvent};
+use rig_live_webrtc::{LivePeer, OPUS_PAYLOAD_TYPE, OpusPacket, PeerEvent};
 use rtc::media::Sample;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

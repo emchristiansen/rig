@@ -64,6 +64,15 @@ pub(crate) fn slot<'a, T: Default>(
     slot
 }
 
+/// The list at `key` of `item`, made empty when it is absent or not a
+/// list. `None` when `item` is not an object.
+pub(crate) fn list<'a>(
+    item: &'a mut serde_json::Value,
+    key: &str,
+) -> Option<&'a mut Vec<serde_json::Value>> {
+    slot(item.as_object_mut()?, key, serde_json::Value::Array).as_array_mut()
+}
+
 /// The reassembler of a wire whose decoders record `raw` themselves, which
 /// only an operation with [`Free`] events can: it records
 /// nothing.
@@ -99,14 +108,14 @@ impl<Op: Operation<Emit = Free>> Serves<Op> for Unreassembled {}
 /// The document `frames` rebuild: each frame `decoder` classifies as known
 /// is handed to `reassembler`, as the driver hands it.
 #[cfg(test)]
-pub(crate) fn rebuild<'id, Op, F, D, R>(
+pub(crate) fn rebuild<Op, F, D, R>(
     decoder: &D,
     mut reassembler: R,
     frames: impl IntoIterator<Item = F>,
 ) -> serde_json::Value
 where
     Op: Operation,
-    D: super::Decoder<'id, Op, F>,
+    D: super::Decoder<Op, F>,
     R: Reassemble<D::Event>,
 {
     for frame in frames {

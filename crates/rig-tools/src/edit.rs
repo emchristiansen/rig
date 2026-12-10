@@ -9,10 +9,10 @@
 //! instead, with the closest text to an `old_text` that was not found.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use rig_core::completion::ToolAnnotations;
 use rig_core::tool::{
@@ -22,9 +22,9 @@ use rig_core::tool::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::fs::{diff, io_error};
-use crate::workspace::{Local, Workspace, text_error, text_of};
-use crate::{Seen, blocking, clip};
+use crate::fs::diff;
+use crate::workspace::{Endings, Root, Workspace, text_error, text_of};
+use crate::{Seen, Source, blocking, excerpt, shell_path};
 
 /// Most matches an ambiguity error lists by line, and most changed places
 /// a reply lists.
@@ -33,37 +33,21 @@ const MAX_LISTED: usize = 8;
 /// characters of each.
 const MAX_CLOSEST: usize = 20;
 const MAX_CLOSEST_CHARS: usize = 300;
+/// Most guarded write rounds before reporting a concurrent-edit conflict.
+const MAX_WRITE_TRIES: usize = 4;
 
 /// Replaces text in a file. Publishes the file it changed
 /// ([`FilesChanged`]): its [resolved](Workspace) path, and the
 /// whole diff.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Edit {
-    /// Where the file is edited.
-    pub workspace: Arc<dyn Workspace>,
-    /// The directory a relative path is edited in; `None` is the
-    /// workspace's working directory.
-    pub base: Option<PathBuf>,
-    /// Whether a path that resolves outside `base` is refused, before
-    /// anything is read.
-    pub confine: bool,
+    /// Where the files are, and the directory a relative path is taken from.
+    pub root: Root,
     /// The files [`Read`](crate::Read) showed and edits left, shared with
     /// it: an `old_text` not found asks for a new read only of a file that
     /// changed since, and an edit of a file seen whole is made from that
     /// text, in one [`write_if`](Workspace::write_if).
     pub seen: Seen,
-}
-
-impl Default for Edit {
-    /// Edits this machine's files, from this process's working directory.
-    fn default() -> Self {
-        Self {
-            workspace: Arc::new(Local),
-            base: None,
-            confine: false,
-            seen: Seen::default(),
-        }
-    }
 }
 
 /// Arguments of [`Edit`].
@@ -126,16 +110,10 @@ impl Tool for Edit {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Replace text in one file. Each entry of `edits` replaces `old_text` with `new_text`. \
-         Copy each `old_text` from the file as `read` showed it, with just enough lines around \
-         the change to match one place, or set `replace_all` to replace every exact match. \
-         Text with no exact match still matches line by line once trailing whitespace and \
-         typographic quotes, dashes and spaces are evened out, but only where exactly one place \
-         matches that way, and the result says so. Make all changes to one file in one call, \
-         one entry per change: the entries apply in order, each to the text the ones before it \
-         left, and all of them or none. Returns the lines that now hold the changed text, and \
-         those lines and a few around each as the file now holds them, so there is no need to \
-         read it again."
+        "Replace text in one file. Copy each `old_text` exactly from `read` with enough \
+         surrounding lines to match one place, or set `replace_all` to replace every exact \
+         match. Batch all edits to one file in one call; all apply or none. The result shows \
+         the changed lines with context, so do not re-read the file after."
             .to_owned()
     }
 
@@ -151,9 +129,7 @@ impl Tool for Edit {
     }
 
     fn footprint(&self, args: &EditArgs) -> Touches {
-        Touches::Writes(Scope::Paths(vec![
-            self.workspace.resolve(self.base.as_deref(), &args.path),
-        ]))
+        Touches::Writes(Scope::Paths(vec![self.root.resolve(&args.path)]))
     }
 
     async fn call(
@@ -161,10 +137,8 @@ impl Tool for Edit {
         context: &mut ToolContext,
         args: EditArgs,
     ) -> Result<String, ToolExecutionError> {
-        let path = self
-            .workspace
-            .place(self.base.as_deref(), self.confine, &args.path)?;
-        let workspace = self.workspace.clone();
+        let path = self.root.place(&args.path)?;
+        let workspace = self.root.workspace.clone();
         let seen = self.seen.clone();
         let (output, change) = blocking(move || edit(&*workspace, &seen, path, args)).await?;
         context.insert_result(FilesChanged(vec![change]))?;
@@ -179,51 +153,53 @@ fn edit(
     args: EditArgs,
 ) -> Result<(String, FileChange), ToolExecutionError> {
     let path = resolved.to_string_lossy();
-    // From the text seen last, the edit is one write, made only while the
-    // file still holds that text; else it is made from what the file holds.
-    let mut held = None;
-    if let Some((hash, text)) = seen.text(&resolved)
-        && let Ok(applied) = apply_to(&path, &text, &args.edits, false)
-    {
+    // From the text seen last, the edit is one write; else it is made from
+    // what the file holds. Either is written only while the file still
+    // holds the text it was made from, and made again from what it holds
+    // instead.
+    let mut held = seen.text(&resolved).map(|(_, text)| text.to_string());
+    for _ in 0..MAX_WRITE_TRIES {
+        let read = held.is_none();
+        let raw = match held.take() {
+            Some(raw) => raw,
+            None => workspace.read_text(&resolved)?,
+        };
+        let hash = content_hash(raw.as_bytes());
+        let changed = seen.hash(&resolved).is_some_and(|seen| seen != hash);
+        let applied = match apply_to(&path, &raw, &args.edits, changed) {
+            Err(_) if !read => continue,
+            applied => applied?,
+        };
+        let failed = |error| {
+            seen.forget(&resolved);
+            text_error(&path, error)
+        };
         let now = workspace
-            .write_if(&resolved, applied.text.as_bytes(), &hash)
-            .map_err(|error| {
-                seen.forget(&resolved);
-                text_error(&path, error)
-            })?;
-        match now {
+            .write_if(&resolved, applied.text.as_bytes(), Some(&hash))
+            .map_err(failed)?;
+        match now.map(text_of).transpose().map_err(failed)? {
             None => return Ok(reply(seen, &resolved, &args, applied)),
-            Some(now) => held = Some(text_of(now).map_err(|error| text_error(&path, error))?),
+            Some(now) => held = Some(now),
         }
     }
-    let raw = match held {
-        Some(raw) => raw,
-        None => workspace.read_text(&resolved)?,
-    };
-    let changed = seen
-        .hash(&resolved)
-        .is_some_and(|hash| hash != content_hash(raw.as_bytes()));
-    let applied = apply_to(&path, &raw, &args.edits, changed)?;
-    workspace
-        .write(&resolved, applied.text.as_bytes())
-        .map_err(|error| {
-            seen.forget(&resolved);
-            io_error(&path, error)
-        })?;
-    Ok(reply(seen, &resolved, &args, applied))
+    seen.forget(&resolved);
+    Err(ToolExecutionError::other(format!(
+        "{path} kept changing while editing; read it again and try once more"
+    )))
 }
 
 /// What an edit that wrote `applied` to `resolved` answers and publishes,
 /// noting the text it left as seen.
 fn reply(seen: &Seen, resolved: &Path, args: &EditArgs, applied: Applied) -> (String, FileChange) {
     seen.saw_whole(resolved, &applied.text);
-    let places = places(&applied.change);
+    let (places, changed) = summarize(&applied.change);
     let at = changed_at(&places, &applied.change, applied.replaced, args.edits.len());
     let mut out = format!("Edited {}: {at}.", args.path);
     for note in applied.notes {
         let _ = write!(out, "\nNote: {note}");
     }
-    out.push_str(&around(&applied.text, &places));
+    let path = shell_path(&resolved.to_string_lossy());
+    out.push_str(&around(&applied.text, &places, &changed, path.as_deref()));
     (out, applied.change)
 }
 
@@ -236,9 +212,18 @@ const MAX_PLACE: usize = 30;
 
 /// The lines of `text`, the file after an edit, at and around each of
 /// `places`, as they are now: each run of them under a `[lines A-B]` line,
-/// with long lines cut, so the reply shows the result without a new read.
-fn around(text: &str, places: &[Place]) -> String {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+/// so the reply shows the result without a new read. A long line is cut;
+/// one cut before the text the edit `changed` in it says where that text
+/// is, with a command that shows it in the file at `path` (quoted for
+/// `sh`), when given.
+fn around(
+    text: &str,
+    places: &[Place],
+    changed: &BTreeMap<usize, Range<usize>>,
+    path: Option<&str>,
+) -> String {
+    let bom = text.strip_prefix('\u{feff}');
+    let text = bom.unwrap_or(text);
     let lines: Vec<&str> = text.lines().collect();
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for place in places {
@@ -275,8 +260,15 @@ fn around(text: &str, places: &[Place]) -> String {
             if count > MAX_PLACE && number >= first + half && number <= last - half {
                 continue;
             }
+            let before = match number == 1 && bom.is_some() {
+                true => '\u{feff}'.len_utf8(),
+                false => 0,
+            };
+            let cut = excerpt(line, changed.get(&number).cloned(), MAX_CLOSEST_CHARS).after(before);
+            let source = path.map(|path| Source { path, line: number });
             out.push('\n');
-            out.push_str(clip(line, MAX_CLOSEST_CHARS));
+            out.push_str(cut.kept());
+            out.push_str(&cut.mark("the change", source));
             shown += 1;
         }
     }
@@ -332,9 +324,38 @@ enum Place {
     Removed(usize),
 }
 
-/// Each run of changed lines in `change`'s hunks, in order.
-fn places(change: &FileChange) -> Vec<Place> {
-    let mut places = Vec::new();
+/// `line`'s text without its line end.
+fn text(line: &HunkLine) -> &str {
+    line.text().trim_end_matches(['\n', '\r'])
+}
+
+/// The bytes of `new` that differ from `old`: after what both start with
+/// and before what both then end with.
+fn differs(old: &str, new: &str) -> Range<usize> {
+    let (start, end) = common_ends(new, old);
+    start.len()..new.len() - end.len()
+}
+
+/// What `one` starts with as `other` does, and what the rest of it ends
+/// with as the rest of `other` does.
+fn common_ends<'a>(one: &'a str, other: &str) -> (&'a str, &'a str) {
+    let same = |(a, b): &(char, char)| a == b;
+    let bytes = |(a, _): (char, char)| a.len_utf8();
+    let starts = one.chars().zip(other.chars());
+    let start: usize = starts.take_while(same).map(bytes).sum();
+    let (head, rest) = one.split_at_checked(start).unwrap_or_default();
+    let others = other.get(start..).unwrap_or_default().chars().rev();
+    let ends = rest.chars().rev().zip(others);
+    let end: usize = ends.take_while(same).map(bytes).sum();
+    (head, rest.get(rest.len() - end..).unwrap_or_default())
+}
+
+/// Each run of changed lines in `change`'s hunks, in order, and the
+/// changed bytes of each line it added, by its number in the file after
+/// it: what differs from the removed line it is paired with in order, or
+/// all of it when it is paired with none.
+fn summarize(change: &FileChange) -> (Vec<Place>, BTreeMap<usize, Range<usize>>) {
+    let (mut places, mut spans) = (Vec::new(), BTreeMap::new());
     for hunk in &change.hunks {
         let kept = |line: &HunkLine| matches!(line, HunkLine::Same(_));
         let mut runs = hunk.lines.chunk_by(|a, b| kept(a) == kept(b)).peekable();
@@ -345,18 +366,25 @@ fn places(change: &FileChange) -> Vec<Place> {
                 at += run.len();
                 continue;
             }
-            let added = run.iter().filter(|line| line.sign() == '+').count();
-            places.push(match added {
+            let (removed, added): (Vec<&HunkLine>, Vec<&HunkLine>) =
+                (run.iter()).partition(|line| matches!(line, HunkLine::Removed(_)));
+            for (index, line) in added.iter().enumerate() {
+                let new = text(line);
+                let old = removed.get(index);
+                let span = old.map_or(0..new.len(), |old| differs(text(old), new));
+                spans.insert(at + index, span);
+            }
+            places.push(match added.len() {
                 // Hunks keep the lines after a change, so a run that ends
                 // its hunk ends the file: lines removed there are at its last.
                 0 if runs.peek().is_none() => Place::Removed(at.saturating_sub(1).max(1)),
                 0 => Place::Removed(at),
                 added => Place::Lines(at, at + added - 1),
             });
-            at += added;
+            at += added.len();
         }
     }
-    places
+    (places, spans)
 }
 
 /// What [`apply`] makes of a file's text.
@@ -474,7 +502,9 @@ fn apply_to(
                     ));
                 }
             }
-            Err(miss) => failed.push(format!("{label}{}", miss.explain())),
+            Err(Miss::Ambiguous { lines, loose }) => {
+                failed.push(format!("{label}{}", ambiguous(&lines, loose)));
+            }
             Ok(found) => {
                 if let Some(note) = found.note {
                     notes.push(format!("{label}{note}"));
@@ -564,8 +594,7 @@ impl<'a> Decoded<'a> {
         };
         // Only a file whose every line ends in CRLF is converted; a mixed
         // one is edited as it is, and loose matching ignores its `\r`s.
-        let newlines = body.matches('\n').count();
-        let crlf = newlines > 0 && body.matches("\r\n").count() == newlines;
+        let crlf = Endings::of(body) == Endings::Crlf;
         let text = if crlf {
             Cow::Owned(body.replace("\r\n", "\n"))
         } else {
@@ -645,38 +674,31 @@ enum Miss {
     Ambiguous { lines: Vec<usize>, loose: bool },
 }
 
-impl Miss {
-    /// What went wrong and what to send instead.
-    fn explain(&self) -> String {
-        match self {
-            Miss::Ambiguous { lines, loose } => {
-                let listed: Vec<String> = lines
-                    .iter()
-                    .take(MAX_LISTED)
-                    .map(ToString::to_string)
-                    .collect();
-                let more = lines.len().saturating_sub(MAX_LISTED);
-                let more = if more > 0 {
-                    format!(" and {more} more")
-                } else {
-                    String::new()
-                };
-                format!(
-                    "`old_text` {}matches {} places, starting at lines {}{more}; add the lines \
-                     around the one to change so it matches once, or set `replace_all` to \
-                     change every one",
-                    if *loose {
-                        "does not match exactly, and loosely "
-                    } else {
-                        ""
-                    },
-                    lines.len(),
-                    listed.join(", ")
-                )
-            }
-            Miss::NotFound => not_found("the file", false, false),
-        }
-    }
+/// What an `old_text` that matches at `lines` ([`Miss::Ambiguous`]) got
+/// wrong, and what to send instead.
+fn ambiguous(lines: &[usize], loose: bool) -> String {
+    let listed: Vec<String> = lines
+        .iter()
+        .take(MAX_LISTED)
+        .map(ToString::to_string)
+        .collect();
+    let more = lines.len().saturating_sub(MAX_LISTED);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    // `replace_all` takes exact matches only.
+    let (how, all) = match loose {
+        true => ("does not match exactly, and loosely ", ""),
+        false => ("", ", or set `replace_all` to change every one"),
+    };
+    format!(
+        "`old_text` {how}matches {} places, starting at lines {}{more}; add the lines around the \
+         one to change so it matches once{all}",
+        lines.len(),
+        listed.join(", ")
+    )
 }
 
 /// Why an `old_text` matched nowhere in `path`, which `changed` since it
@@ -742,7 +764,7 @@ fn nearest(text: &str, old: &str) -> Option<Near> {
     }
     let shown: Vec<String> = (start..start + size)
         .take(MAX_CLOSEST)
-        .map(|index| clip(file.line(index), MAX_CLOSEST_CHARS).to_owned())
+        .map(|index| excerpt(file.line(index), None, MAX_CLOSEST_CHARS).shown())
         .collect();
     let mut text = shown.join("\n");
     if size > MAX_CLOSEST {
@@ -758,20 +780,13 @@ fn nearest(text: &str, old: &str) -> Option<Near> {
 /// How alike two lines are, from 0 to 1: the characters their starts and
 /// ends share, over the longer one's.
 fn alike(one: &str, other: &str) -> f64 {
-    let (one, other): (Vec<char>, Vec<char>) = (one.chars().collect(), other.chars().collect());
-    let longest = one.len().max(other.len());
+    let (ones, others) = (one.chars().count(), other.chars().count());
+    let longest = ones.max(others);
     if longest == 0 {
         return 1.0;
     }
-    let start = one.iter().zip(&other).take_while(|(a, b)| a == b).count();
-    let end = one
-        .iter()
-        .rev()
-        .zip(other.iter().rev())
-        .take(one.len().min(other.len()) - start)
-        .take_while(|(a, b)| a == b)
-        .count();
-    (start + end) as f64 / longest as f64
+    let (start, end) = common_ends(one, other);
+    (start.chars().count() + end.chars().count()) as f64 / longest as f64
 }
 
 /// Finds `old` in `text`: exactly, else line by line with trailing

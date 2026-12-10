@@ -15,7 +15,9 @@ use super::message::{
 use super::options::{
     CacheRetention, GenerationOptions, OnUnsupported, Reasoning, ServiceTier, Verbosity,
 };
-use super::provider_options::{ExtensionOptions, ProviderExtension, ProviderOptions, ReplyExtras};
+use super::provider_options::{
+    ExtraKey, IntoOpt, MapOptionKey, OptionKey, ProviderOptions, read_extra,
+};
 use crate::error::ProviderError;
 use crate::json_utils::remove_preserving_order;
 use crate::message::ToolChoice;
@@ -320,7 +322,7 @@ pub struct CompletionResponse {
     /// explanation. The turn's message then ends in [`StopReason::Error`]
     /// and is never replayed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub error: Option<crate::completion::ResponseError>,
     /// Why the reply stopped before the provider ended it, when the caller
     /// stopped reading: the turn's message then ends in
     /// [`StopReason::Aborted`] and is replayed as its text alone.
@@ -389,38 +391,16 @@ impl CompletionResponse {
         &self.origin.provider
     }
 
-    /// `P`'s typed view of [`Self::raw`]. `None` unless `P` is the provider
-    /// that produced the reply.
+    /// The value reply key `key` reads from [`Self::raw`]: `None` when the
+    /// key belongs to another provider or to a route other than the one
+    /// that produced the reply, or when the reply lacks the value. Only the
+    /// one field is decoded.
     ///
     /// # Errors
     ///
-    /// The inner result fails when `raw` does not hold `P`'s extras.
-    pub fn extras<P: ProviderExtension>(&self) -> Option<Result<P::Extras, serde_json::Error>> {
-        (self.origin.provider == P::PROVIDER)
-            .then(|| P::Extras::from_reply(&self.origin.api, &self.raw))
-    }
-
-    /// `P`'s typed view of [`Self::raw`], or the empty view (every field
-    /// `None`) when it cannot be read: when another provider produced the
-    /// reply, or when `raw` does not hold `P`'s extras. A decode failure is
-    /// logged at `debug`; use [`Self::extras`] to tell the cases apart.
-    pub fn extras_lossy<P: ProviderExtension>(&self) -> P::Extras
-    where
-        P::Extras: Default,
-    {
-        match self.extras::<P>() {
-            Some(Ok(extras)) => extras,
-            Some(Err(error)) => {
-                tracing::debug!(
-                    provider = P::PROVIDER,
-                    api = %self.origin.api,
-                    %error,
-                    "reply extras did not decode; reading them as empty"
-                );
-                P::Extras::default()
-            }
-            None => P::Extras::default(),
-        }
+    /// When the value is present but is not the key's type.
+    pub fn extra<K: ExtraKey>(&self, key: K) -> Result<Option<K::Value>, serde_json::Error> {
+        read_extra(key, &self.origin.provider, &self.origin.api, &self.raw)
     }
 
     /// The model the provider reported, when it reported one.
@@ -450,10 +430,27 @@ impl CompletionResponse {
     /// The tool calls the provider ended the reply in the middle of (their
     /// arguments as far as they came), in the order they opened, such as a
     /// call cut by [`FinishReason::Length`]. Empty when every call in
-    /// [`Self::choice`] was finished.
+    /// [`Self::choice`] was finished. The calls to answer as cut off are
+    /// [`cut_off_calls`](Self::cut_off_calls).
     pub fn unfinished_calls(&self) -> impl Iterator<Item = &ToolCall> {
         self.tool_calls()
             .filter(|call| self.unfinished_calls.contains(&call.id))
+    }
+
+    /// The calls a host answers as cut off and never runs: the
+    /// [`unfinished_calls`](Self::unfinished_calls) of a reply whose finish
+    /// reason [truncated its output](FinishReason::truncated_output), the
+    /// output limit or a content filter. Empty for any other finish reason
+    /// or none, even with unfinished calls, such as a reply the caller
+    /// stopped reading, whose calls are its own to settle. Today only a
+    /// streamed reply marks calls unfinished, so a reply that came whole
+    /// has none.
+    pub fn cut_off_calls(&self) -> impl Iterator<Item = &ToolCall> {
+        let truncated = self
+            .finish_reason
+            .as_ref()
+            .is_some_and(FinishReason::truncated_output);
+        self.unfinished_calls().filter(move |_| truncated)
     }
 
     /// The same response, `calls` (ids of calls in [`Self::choice`]) being
@@ -479,7 +476,7 @@ impl CompletionResponse {
     /// is [`StopReason::Aborted`].
     pub fn stop(&self) -> StopReason {
         if let Some(error) = &self.error {
-            return StopReason::Error(error.clone());
+            return StopReason::Error(error.to_string());
         }
         if let Some(reason) = &self.aborted {
             return StopReason::Aborted(reason.clone());
@@ -518,13 +515,7 @@ impl CompletionResponse {
 
     /// The text parts of [`Self::choice`], concatenated in order.
     pub fn text(&self) -> String {
-        self.choice
-            .iter()
-            .filter_map(|part| match part {
-                AssistantContent::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect()
+        AssistantContent::concat_text(&self.choice)
     }
 
     /// The reasoning text of [`Self::choice`], concatenated in order.
@@ -543,13 +534,12 @@ impl CompletionResponse {
     /// order with its origin and stop, or `None` for an
     /// empty choice.
     pub fn message(&self) -> Option<Message> {
-        if self.choice.is_empty() {
-            return None;
-        }
-        Some(Message::Assistant(AssistantMessage {
-            content: self.choice.clone(),
-            ..self.head()
-        }))
+        (!self.choice.is_empty()).then(|| {
+            Message::Assistant(AssistantMessage {
+                content: self.choice.clone(),
+                ..self.head()
+            })
+        })
     }
 
     /// The turn this response began, holding `content`, for a runtime that
@@ -585,38 +575,30 @@ impl CompletionResponse {
 
     /// The tool calls in [`Self::choice`], in order.
     pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
-        self.choice.iter().filter_map(|part| match part {
-            AssistantContent::ToolCall(call) => Some(call),
-            _ => None,
-        })
+        self.choice
+            .iter()
+            .filter_map(AssistantContent::as_tool_call)
     }
 
     /// Sets or clears the finish reason, reconciling a present reason with the choice.
     pub fn with_optional_finish_reason(mut self, finish_reason: Option<FinishReason>) -> Self {
-        let has_tool_call = self
-            .choice
-            .iter()
-            .any(|content| matches!(content, AssistantContent::ToolCall(_)));
+        let has_tool_call = self.tool_calls().next().is_some();
         self.finish_reason =
             finish_reason.map(|reason| reason.reconcile_with_output(has_tool_call));
         self
     }
 }
 
-/// Deserialization shape routed through builders for finish-reason reconciliation
-/// and empty-identifier normalization.
+/// Deserialization shape routed through normalization for finish-reason
+/// reconciliation and empty-identifier stripping.
 #[derive(Deserialize)]
 struct CompletionResponseRepr {
     choice: Vec<AssistantContent>,
     usage: Usage,
     origin: Origin,
-    #[serde(default)]
-    error: Option<String>,
-    #[serde(default)]
+    error: Option<crate::completion::ResponseError>,
     aborted: Option<String>,
-    #[serde(default)]
     provider_request_id: Option<String>,
-    #[serde(default)]
     finish_reason: Option<FinishReason>,
     #[serde(default)]
     accepts_unknown_finish_reasons: bool,
@@ -627,29 +609,25 @@ struct CompletionResponseRepr {
 
 impl From<CompletionResponseRepr> for CompletionResponse {
     fn from(repr: CompletionResponseRepr) -> Self {
-        let CompletionResponseRepr {
-            choice,
-            usage,
-            mut origin,
-            error,
-            aborted,
-            provider_request_id,
-            finish_reason,
-            accepts_unknown_finish_reasons,
-            unfinished_calls,
-            raw,
-        } = repr;
         use crate::provider_response::reported;
-        origin.response_id = reported(origin.response_id);
-        origin.response_model = reported(origin.response_model);
-        let mut response =
-            Self::new(choice, usage, origin, raw).with_optional_finish_reason(finish_reason);
-        response.error = error;
-        response.aborted = aborted;
-        response.provider_request_id = reported(provider_request_id);
-        response.accepts_unknown_finish_reasons = accepts_unknown_finish_reasons;
-        response.unfinished_calls = unfinished_calls;
-        response
+        let origin = Origin {
+            response_id: reported(repr.origin.response_id),
+            response_model: reported(repr.origin.response_model),
+            ..repr.origin
+        };
+        Self {
+            choice: repr.choice,
+            usage: repr.usage,
+            origin,
+            error: repr.error,
+            aborted: repr.aborted,
+            provider_request_id: reported(repr.provider_request_id),
+            finish_reason: None,
+            accepts_unknown_finish_reasons: repr.accepts_unknown_finish_reasons,
+            unfinished_calls: repr.unfinished_calls,
+            raw: repr.raw,
+        }
+        .with_optional_finish_reason(repr.finish_reason)
     }
 }
 
@@ -711,6 +689,9 @@ pub struct Usage {
     /// search, code execution), so it can be lower than the bill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
+    /// Whether this sum misses a figure, as [`Self::tokens_complete`] reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) incomplete_tokens: bool,
 }
 
 impl Usage {
@@ -725,12 +706,26 @@ impl Usage {
             tool_use_prompt_tokens: None,
             reasoning_tokens: None,
             cost: None,
+            incomplete_tokens: false,
         }
     }
 
     /// Whether the provider reported any counter or a cost.
     pub fn is_reported(&self) -> bool {
-        *self != Self::default()
+        Self {
+            incomplete_tokens: false,
+            ..*self
+        } != Self::default()
+    }
+
+    /// Whether this sum has a figure from every call for each of input,
+    /// output and total. `false` means a summed counter can be lower than
+    /// what the calls used. A counter no call reported stays `None`, which
+    /// does not make the sum incomplete, and the detail counters such as
+    /// [`Self::reasoning_tokens`](field@Self::reasoning_tokens) are not
+    /// considered.
+    pub fn tokens_complete(&self) -> bool {
+        !self.incomplete_tokens
     }
 
     /// The tokens the call read and wrote, what a conversation's next
@@ -814,19 +809,36 @@ impl Usage {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Cost {
     /// Uncached input tokens.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub input: Option<f64>,
     /// Output tokens, reasoning included.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub output: Option<f64>,
     /// Input tokens read from a cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub cache_read: Option<f64>,
     /// Input tokens written to a cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub cache_write: Option<f64>,
     /// The whole charge, or a lower bound of it when the cost is not
     /// complete.
+    #[serde(deserialize_with = "crate::json_utils::floats")]
     pub total: f64,
     /// Whether a part with tokens had no price, so `total` leaves it out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -862,25 +874,14 @@ impl Cost {
 
     /// A cost split into its parts, each known; `total` is their sum.
     pub fn from_parts(input: f64, output: f64, cache_read: f64, cache_write: f64) -> Self {
-        Self {
-            input: Some(input),
-            output: Some(output),
-            cache_read: Some(cache_read),
-            cache_write: Some(cache_write),
-            total: input + output + cache_read + cache_write,
-            incomplete: false,
-        }
+        Self::priced(input, output, Some(cache_read), Some(cache_write))
     }
 
     /// A cost known only as its total; every part is `None`.
     pub fn from_total(total: f64) -> Self {
         Self {
-            input: None,
-            output: None,
-            cache_read: None,
-            cache_write: None,
             total,
-            incomplete: false,
+            ..Self::default()
         }
     }
 
@@ -938,12 +939,22 @@ impl Add for Cost {
 }
 
 /// Sum two counters where an unreported side does not turn a reported one
-/// into "unreported".
+/// into "unreported". A running account stops at `u64::MAX` rather than
+/// wrap.
 fn add_counter(lhs: Option<u64>, rhs: Option<u64>) -> Option<u64> {
     match (lhs, rhs) {
         (None, None) => None,
-        (lhs, rhs) => Some(lhs.unwrap_or(0) + rhs.unwrap_or(0)),
+        (lhs, rhs) => Some(lhs.unwrap_or(0).saturating_add(rhs.unwrap_or(0))),
     }
+}
+
+/// The sum of the token `counts` one reply reported, or an error when it
+/// overflows: no reply counts that many tokens, so its usage is malformed.
+pub(crate) fn token_sum(counts: impl IntoIterator<Item = u64>) -> Result<u64, ProviderError> {
+    counts
+        .into_iter()
+        .try_fold(0_u64, u64::checked_add)
+        .ok_or_else(|| ProviderError::Response("the reply's token counts overflow".to_owned()))
 }
 
 impl Add for Usage {
@@ -958,10 +969,32 @@ impl Add for Usage {
 /// Token counters add where an unreported side adds nothing. Cost sums only
 /// when both sides have one: a turn whose cost is unknown makes the sum
 /// unknown, rather than too low. A side that reports nothing at all
-/// ([`Usage::is_reported`] is `false`) is the identity, so a fold from
+/// ([`Usage::is_reported`] is `false`) adds nothing, so a fold from
 /// [`Usage::default`] keeps its first turn's cost.
+///
+/// The sum is no longer [complete](Usage::tokens_complete) when either side
+/// is not, when only one side has input, output or total, or when the right
+/// side reports nothing, which counts as a call that reported nothing. An
+/// empty left side counts as the start of a fold, so fold calls from
+/// [`Usage::default`]: `empty_call + call` leaves no mark.
 impl AddAssign for Usage {
     fn add_assign(&mut self, other: Self) {
+        let gap = |lhs: Option<u64>, rhs: Option<u64>| lhs.is_some() != rhs.is_some();
+        let incomplete_tokens = self.incomplete_tokens
+            || other.incomplete_tokens
+            || !other.is_reported()
+            || (self.is_reported()
+                && (gap(self.input_tokens, other.input_tokens)
+                    || gap(self.output_tokens, other.output_tokens)
+                    || gap(self.total_tokens, other.total_tokens)));
+        self.add_figures(other);
+        self.incomplete_tokens = incomplete_tokens;
+    }
+}
+
+impl Usage {
+    /// Sums the counters and cost of `other` into this one.
+    fn add_figures(&mut self, other: Self) {
         if !other.is_reported() {
             return;
         }
@@ -1001,7 +1034,8 @@ impl AddAssign for Usage {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageTotals {
     /// The token counters summed, with no cost: a call that did not
-    /// report a counter adds nothing to it.
+    /// report a counter adds nothing to it, and
+    /// [`Usage::tokens_complete`] is then `false`.
     pub tokens: Usage,
     /// The known costs summed, in USD.
     pub cost: f64,
@@ -1030,7 +1064,9 @@ impl UsageTotals {
 
     /// Adds what `other` summed.
     pub fn add(&mut self, other: &UsageTotals) {
-        self.tokens += other.tokens;
+        if other.calls > 0 {
+            self.tokens += other.tokens;
+        }
         self.cost += other.cost;
         self.unpriced += other.unpriced;
         self.calls += other.calls;
@@ -1141,14 +1177,18 @@ impl std::fmt::Display for ContextUse {
 /// A token count in at most four characters plus a unit: `999`, `1.2k`,
 /// `45k`, `1.2M`.
 pub fn tokens_label(count: u64) -> String {
-    // Shown rounded, so the float conversion's precision does not matter.
-    let scaled = |unit: f64| count as f64 / unit;
+    // The unit follows the rounded value, so 9,999 reads `10k`, not `10.0k`.
+    let rounded = |unit: u64| count.saturating_add(unit / 2) / unit;
+    let tenths = |unit: u64| {
+        let tenths = rounded(unit / 10);
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
     match count {
         0..1_000 => count.to_string(),
-        1_000..10_000 => format!("{:.1}k", scaled(1e3)),
-        10_000..1_000_000 => format!("{:.0}k", scaled(1e3)),
-        1_000_000..10_000_000 => format!("{:.1}M", scaled(1e6)),
-        _ => format!("{:.0}M", scaled(1e6)),
+        _ if rounded(100) < 100 => format!("{}k", tenths(1_000)),
+        _ if rounded(1_000) < 1_000 => format!("{}k", rounded(1_000)),
+        _ if rounded(100_000) < 100 => format!("{}M", tenths(1_000_000)),
+        _ => format!("{}M", rounded(1_000_000)),
     }
 }
 
@@ -1171,7 +1211,7 @@ pub struct ProviderCapabilities {
     /// Whether the model answers a forced tool choice (`Required` or
     /// `Specific`) with an error. Rig then does not force the output tool
     /// of its own structured-output flow (the extractor). Defaults to `false`.
-    #[serde(default, skip_serializing_if = "crate::json_utils::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rejects_forced_tool_choice: bool,
 }
 
@@ -1220,6 +1260,7 @@ pub struct CompletionRequest {
     /// so copying a request copies pointers.
     pub tools: Vec<Arc<ToolDefinition>>,
     /// The temperature to be sent to the completion model provider
+    #[serde(default, deserialize_with = "crate::json_utils::floats")]
     pub temperature: Option<f64>,
     /// The max tokens to be sent to the completion model provider
     pub max_tokens: Option<u64>,
@@ -1323,9 +1364,9 @@ impl CompletionRequest {
     /// `String` and is not checked. A tool result holding one empty text
     /// block is not empty.
     ///
-    /// [`Model::call`](crate::driver::Model::call),
-    /// [`Model::stream`](crate::driver::Model::stream) and their `_observed`
-    /// twins run it before encoding, so it covers
+    /// [`Model::call`](crate::driver::Model::call)
+    /// and [`Model::stream`](crate::driver::Model::stream) run it before
+    /// encoding, so it covers
     /// [`DynModel`](crate::DynModel), every model a handler serves and the
     /// agent runtimes built on them. The OpenAI Responses websocket session
     /// sends without the driver and runs it on each send. Code that encodes
@@ -1337,27 +1378,22 @@ impl CompletionRequest {
             ));
         }
 
-        let empty_message = |role: &str, index: usize| {
-            ProviderError::request(format!(
+        if let Some((index, role)) =
+            self.chat_history
+                .iter()
+                .enumerate()
+                .find_map(|(index, message)| match &**message {
+                    Message::User { content } if content.is_empty() => Some((index, "user")),
+                    Message::Assistant(turn) if turn.content.is_empty() => {
+                        Some((index, "assistant"))
+                    }
+                    Message::System { .. } | Message::User { .. } | Message::Assistant(_) => None,
+                })
+        {
+            return Err(ProviderError::request(format!(
                 "{role} message at index {index} has no content; \
                  providers reject empty content blocks"
-            ))
-        };
-
-        for (index, message) in self.chat_history.iter().enumerate() {
-            match &**message {
-                Message::System { .. } => {}
-                Message::Assistant(AssistantMessage { content, .. }) => {
-                    if content.is_empty() {
-                        return Err(empty_message("assistant", index));
-                    }
-                }
-                Message::User { content } => {
-                    if content.is_empty() {
-                        return Err(empty_message("user", index));
-                    }
-                }
-            }
+            )));
         }
 
         Ok(())
@@ -1380,15 +1416,12 @@ impl CompletionRequest {
     /// Most providers do not accept documents directly as input, so it needs to convert into a
     /// `Message` so that it can be incorporated into `chat_history`.
     pub fn normalized_documents(&self) -> Option<Message> {
-        Self::normalized_documents_from(&self.documents)
-    }
-
-    fn normalized_documents_from(documents: &[Document]) -> Option<Message> {
-        if documents.is_empty() {
+        if self.documents.is_empty() {
             return None;
         }
 
-        let content = documents
+        let content = self
+            .documents
             .iter()
             .map(|doc| UserContent::document_text(doc.to_string(), Some(DocumentMediaType::TXT)))
             .collect();
@@ -1466,30 +1499,23 @@ fn merge_provider_tools_into_additional_params(
         return additional_params;
     }
 
-    let mut provider_tools_json = provider_tools
-        .into_iter()
-        .map(|ProviderToolDefinition { kind, mut config }| {
-            // Force the provider tool type from the strongly-typed field.
-            config.insert("type".to_string(), serde_json::Value::String(kind));
-            serde_json::Value::Object(config)
-        })
-        .collect::<Vec<_>>();
-
     let mut params_map = match additional_params {
+        None | Some(serde_json::Value::Null) => serde_json::Map::new(),
         Some(serde_json::Value::Object(map)) => map,
-        Some(serde_json::Value::Bool(stream)) => {
-            let mut map = serde_json::Map::new();
-            map.insert("stream".to_string(), serde_json::Value::Bool(stream));
-            map
-        }
-        _ => serde_json::Map::new(),
+        Some(other) => return Some(other),
     };
 
     let mut merged_tools = match remove_preserving_order(&mut params_map, "tools") {
         Some(serde_json::Value::Array(existing)) => existing,
         _ => Vec::new(),
     };
-    merged_tools.append(&mut provider_tools_json);
+    merged_tools.extend(provider_tools.into_iter().map(
+        |ProviderToolDefinition { kind, mut config }| {
+            // Force the provider tool type from the strongly-typed field.
+            config.insert("type".to_string(), serde_json::Value::String(kind));
+            serde_json::Value::Object(config)
+        },
+    ));
     params_map.insert("tools".to_string(), serde_json::Value::Array(merged_tools));
     Some(serde_json::Value::Object(params_map))
 }
@@ -1601,13 +1627,17 @@ impl CompletionRequest {
 
     /// Add a provider-hosted tool: appended to `additional_params.tools`,
     /// so a later [`Self::additional_params`] with a `tools` key replaces
-    /// it.
+    /// it. If `additional_params` is already an invalid non-null, non-object
+    /// value, it is preserved unchanged so request encoding rejects it
+    /// rather than silently discarding it.
     pub fn provider_tool(self, tool: ProviderToolDefinition) -> Self {
         self.provider_tools(vec![tool])
     }
 
     /// Add provider-hosted tools in order: appended to
-    /// `additional_params.tools`.
+    /// `additional_params.tools`. If `additional_params` is already an
+    /// invalid non-null, non-object value, it is preserved unchanged so
+    /// request encoding rejects it rather than silently discarding it.
     pub fn provider_tools(mut self, tools: Vec<ProviderToolDefinition>) -> Self {
         self.additional_params =
             merge_provider_tools_into_additional_params(self.additional_params.take(), tools);
@@ -1790,39 +1820,52 @@ impl CompletionRequest {
 
     /// Replace the typed per-provider options.
     ///
-    /// Calls apply in order: this replaces every entry, so an entry set by
-    /// an earlier [`Self::provider_option`] is lost, and a later
-    /// [`Self::provider_option`] replaces its provider's entry on top.
+    /// Calls apply in order: this replaces every entry, so a value set by an
+    /// earlier [`Self::opt`] is lost, and a later [`Self::opt`] sets its
+    /// value on top.
     pub fn provider_options(mut self, options: ProviderOptions) -> Self {
         self.provider_options = options;
         self
     }
 
-    /// Store `options` as the entry of their provider
-    /// ([`ExtensionOptions::Ext`]), replacing that provider's entry and
-    /// keeping every other, as [`ProviderOptions::set`] does. Options that
-    /// do not serialize fail the request's encode.
-    ///
-    /// The entry is always stored under `O::Ext`'s key, the built-in
-    /// provider the options type belongs to. A third-party provider whose
-    /// extension reuses a built-in options type (say `OpenAiOptions` for an
-    /// OpenAI-compatible gateway) must store them with
-    /// [`ProviderOptions::with::<P>`](ProviderOptions::with) instead, or its
-    /// wire never reads them.
+    /// Set the typed provider option `key` to `value`
+    /// ([`ProviderOptions::set`]). An unbound key sets its schema's own
+    /// provider; `key.on::<P>()` sets provider `P`.
     ///
     /// ```
-    /// use rig_core::completion::{CompletionRequest, ProviderOptions};
-    /// use rig_core::providers::openrouter::extension::{
-    ///     OpenRouterExt, OpenRouterOptions, ProviderPreferences,
-    /// };
+    /// use rig_core::completion::CompletionRequest;
+    /// use rig_core::providers::azure::extension::AzureExt;
+    /// use rig_core::providers::openai::extension as openai;
     ///
-    /// let request = CompletionRequest::new("hi").provider_option(
-    ///     OpenRouterOptions::new().provider(ProviderPreferences::new().allow_fallbacks(false)),
-    /// );
-    /// assert!(request.provider_options.contains::<OpenRouterExt>());
+    /// let request = CompletionRequest::new("hi")
+    ///     .opt(openai::responses::TOP_LOGPROBS, 5)
+    ///     .opt(openai::LOGPROBS.on::<AzureExt>(), true);
+    /// assert!(request.provider_options.contains::<AzureExt>());
     /// ```
-    pub fn provider_option<O: ExtensionOptions>(mut self, options: O) -> Self {
-        self.provider_options = std::mem::take(&mut self.provider_options).set(options);
+    pub fn opt<K: OptionKey>(mut self, key: K, value: impl IntoOpt<K::Value>) -> Self {
+        self.provider_options = std::mem::take(&mut self.provider_options).set(key, value);
+        self
+    }
+
+    /// Append `item` to the typed list option `key`
+    /// ([`ProviderOptions::push`]).
+    pub fn push_opt<K, T>(mut self, key: K, item: impl IntoOpt<T>) -> Self
+    where
+        K: OptionKey<Value = Vec<T>>,
+    {
+        self.provider_options = std::mem::take(&mut self.provider_options).push(key, item);
+        self
+    }
+
+    /// Set entry `name` of the typed map option `key` to `value`
+    /// ([`ProviderOptions::insert`]).
+    pub fn insert_opt<M: MapOptionKey>(
+        mut self,
+        key: M,
+        name: impl IntoOpt<M::Key>,
+        value: impl IntoOpt<M::Value>,
+    ) -> Self {
+        self.provider_options = std::mem::take(&mut self.provider_options).insert(key, name, value);
         self
     }
 

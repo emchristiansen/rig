@@ -72,7 +72,7 @@ fn wire(base_url: &str) -> CodexResponses {
         OpenAIConfig::with_key(&chatgpt::DIALECT, "test-token")
             .with_base_url(base_url)
             .with_account_id("acct-123"),
-        chatgpt::GPT_5_3_CODEX,
+        "gpt-5.3-codex",
     ))
     .expect("the ChatGPT dialect speaks the Codex contract")
     .with_caller_identity(caller())

@@ -1,9 +1,9 @@
 use rig_harness::prelude::*;
 
 use super::*;
-use crate::tests::{press, type_text, view_app};
+use crate::tests::{line_of, press, push, type_text, view_app};
 use rig_harness::ask::Choice;
-use rig_harness::pick::{Chosen, Picked, Picker};
+use rig_harness::pick::{Chosen, PickItem, Picked, Picker};
 
 /// What the pickers reported, in order.
 #[derive(Resource, Default)]
@@ -92,12 +92,15 @@ fn tab_ticks_several_items_and_enter_picks_them_in_list_order() {
                 ran.0.push(args.args);
             },
         );
-    let picker = Picker::new("Delete which files?")
+    let ticked = PickItem {
+        checked: true,
+        ..PickItem::new("b.log", "note b")
+    };
+    let mut picker = Picker::new("Delete which files?")
         .multiple()
-        .item("a.tmp", "note a")
-        .item("b.log", "note b")
-        .checked(true)
-        .item("c.tmp", "note c");
+        .item("a.tmp", "note a");
+    picker.items.push(ticked);
+    let picker = picker.item("c.tmp", "note c");
     app.world_mut().spawn(picker);
     app.update();
     // b starts ticked: untick it, tick c, then go back up and tick a.
@@ -146,7 +149,7 @@ fn a_picker_filled_in_batches_keeps_what_is_typed_and_selected() {
     app.world_mut().entity_mut(picker).insert(more);
     app.update();
     let state = app.world().get::<PickerInput>(picker);
-    assert_eq!(state.map(PickerInput::filter), Some("rs"));
+    assert_eq!(state.map(|state| state.filter.as_str()), Some("rs"));
     assert_eq!(highlighted(&app), Some(Highlighted(2)));
     press(&mut app, "enter");
     assert_eq!(
@@ -261,6 +264,7 @@ fn a_long_detail_leaves_the_label_half_the_row() {
         ),
         checked: false,
         more: None,
+        parent: None,
     };
     let column = detail_column(std::slice::from_ref(&item), 60);
     let row = item.line(60, column).to_string();
@@ -282,6 +286,7 @@ fn a_long_label_is_shortened_beside_its_whole_detail() {
         detail: Some("$0.42 · 3h ago"),
         checked: false,
         more: None,
+        parent: None,
     };
     let column = detail_column(std::slice::from_ref(&item), 40);
     let row = item.line(40, column).to_string();
@@ -294,6 +299,7 @@ fn a_long_label_is_shortened_beside_its_whole_detail() {
         detail: None,
         checked: false,
         more: None,
+        parent: None,
     };
     assert_eq!(short.line(40, 0).to_string(), "main");
 }
@@ -308,6 +314,7 @@ fn details_start_at_one_column() {
         detail: Some(detail),
         checked: false,
         more: None,
+        parent: None,
     };
     let items = [
         item("main", "the default branch"),
@@ -714,6 +721,32 @@ fn a_superseded_question_keeps_the_users_ticks() {
 }
 
 #[test]
+fn a_superseded_question_adding_a_checked_choice_answers_it_on_enter() {
+    let (mut app, agent) = view_app();
+    app.init_resource::<Answered>().add_observer(record_answers);
+    let old_ask = Ask::new("Approve?")
+        .multiple()
+        .with(Choice::new("0", "read a.rs"))
+        .with(Choice::new("1", "read b.rs"));
+    let old = app
+        .world_mut()
+        .spawn((old_ask.clone(), ForAgent(agent)))
+        .id();
+    app.update();
+    let new_ask = old_ask.with(Choice::new("2", "write c.rs").checked());
+    let new = app.world_mut().spawn((new_ask, ForAgent(agent))).id();
+    app.world_mut()
+        .entity_mut(old)
+        .insert(rig_ecs::stage::SupersededBy(new));
+    app.update();
+    press(&mut app, "enter");
+    assert_eq!(
+        app.world().resource::<Answered>().0,
+        [("Approve?".to_owned(), Some(Answer::choices(["2"])))]
+    );
+}
+
+#[test]
 fn a_pickers_preview_is_drawn_beside_its_list() {
     use rig_core::completion::Message;
     use rig_harness::pick::PickPreview;
@@ -941,9 +974,12 @@ fn a_previews_edges_keep_calls_with_their_results_and_stops() {
     // `c2`, a window holding that call ends past the stop; one without
     // it does not, nor one holding the earlier turn's `c2`.
     let stopped = TurnEnd::Stopped {
-        why: None,
+        by: Some(StopCause::User),
         at: id(9),
-        calls: vec![CallId::from_wire("c2")],
+        calls: id(7)
+            .map(|reply| CallRef { reply, index: 0 })
+            .into_iter()
+            .collect(),
     };
     assert!(whole.end_turn(stopped));
     let (from_second, _) = shown(&whole, id(7));
@@ -1018,4 +1054,580 @@ fn a_preview_counts_what_its_messages_draw() {
     assert_eq!(drawn_size(&reply), "why".len() + "an answer".len());
     assert_eq!(drawn_size(&image), 0);
     assert_eq!(drawn_size(&system), 0);
+}
+
+#[test]
+fn a_picker_filled_again_before_its_first_frame_keeps_the_item_it_opened_on() {
+    let (mut app, _) = view_app();
+    app.init_resource::<Reported>().add_observer(report);
+    let picker = |names: &[&str], selected: usize| Picker {
+        selected,
+        ..(names.iter()).fold(Picker::new("Model"), |picker, name| {
+            picker.item(*name, format!("note {name}"))
+        })
+    };
+    let entity = app.world_mut().spawn(picker(&["a", "b", "c"], 2)).id();
+    app.update();
+    // Its lines move, as the models' do once a sign-in's answer came.
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(picker(&["c", "a", "b"], 1));
+    app.update();
+    press(&mut app, "enter");
+    assert_eq!(
+        app.world().resource::<Reported>().0,
+        [Some(Chosen::item(0))]
+    );
+}
+
+/// A picker that binds Enter to ticking: Enter ticks the highlighted row,
+/// also with a filter typed, and never closes it; the ticks are mirrored as
+/// [`Ticked`] and survive a filter that matches nothing; the keys row says
+/// what Enter and Esc do; Esc closes it without a choice.
+#[test]
+fn a_picker_whose_enter_ticks_mirrors_the_ticks_and_esc_closes_it() {
+    use rig_harness::pick::Ticked;
+
+    use crate::TuiTestScreen;
+
+    let (mut app, _) = view_app();
+    app.init_resource::<Reported>().add_observer(report);
+    app.insert_resource(TuiTestScreen::new(80, 24));
+    let picker = Picker::new("Plugins")
+        .multiple()
+        .item("Welcome", "")
+        .item("Folded output", "")
+        .item("Skills", "");
+    let keys = ChoiceKeys(vec![(KeyCode::Enter, ChoiceAction::Tick)]);
+    let entity = app.world_mut().spawn((picker, keys)).id();
+    app.update();
+    // Enter twice unticks; a third time ticks again.
+    press(&mut app, "enter enter enter");
+    type_text(&mut app, "fold");
+    press(&mut app, "enter");
+    type_text(&mut app, "zzz");
+    press(&mut app, "enter");
+    app.update();
+    let ticked = app.world().get::<Ticked>(entity).cloned();
+    assert_eq!(ticked, Some(Ticked(vec![0, 1])));
+    assert_eq!(shown(&mut app).as_deref(), Some("Plugins"));
+    let rows = app.world().resource::<TuiTestScreen>().rows();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Enter ticks, Esc leaves"))
+            && !rows.iter().any(|row| row.contains("Enter picks")),
+        "{rows:#?}"
+    );
+    press(&mut app, "esc");
+    assert_eq!(shown(&mut app), None);
+    assert_eq!(app.world().resource::<Reported>().0, [None]);
+}
+
+/// A picker of several with a tree: `fruit` holding `apple` and `pear`,
+/// `apple` ticked, then `water` at the top, ticked; Enter ticks.
+fn tree() -> (Picker, ChoiceKeys) {
+    let item = |label: &str, parent: Option<usize>, checked: bool| PickItem {
+        parent,
+        checked,
+        ..PickItem::new(label, "")
+    };
+    let mut picker = Picker::new("Plugins").multiple();
+    picker.items = vec![
+        item("fruit", None, true),
+        item("apple", Some(0), true),
+        item("pear", Some(0), false),
+        item("water", None, true),
+    ];
+    (
+        picker,
+        ChoiceKeys(vec![(KeyCode::Enter, ChoiceAction::Tick)]),
+    )
+}
+
+/// The rows of the screen.
+fn screen_rows(app: &App) -> Vec<String> {
+    app.world()
+        .resource::<crate::TuiTestScreen>()
+        .rows()
+        .to_vec()
+}
+
+/// The screen row holding `text`, if one does.
+fn row_with(app: &App, text: &str) -> Option<String> {
+    screen_rows(app).into_iter().find(|row| row.contains(text))
+}
+
+#[test]
+fn a_tree_opens_and_closes_with_right_and_left_and_a_mixed_branch_shows_it() {
+    use crate::TuiTestScreen;
+
+    let (mut app, _) = view_app();
+    app.insert_resource(TuiTestScreen::new(80, 24));
+    app.world_mut().spawn(tree());
+    app.update();
+    // Branches start folded; a branch with some of its items ticked is mixed.
+    assert!(
+        row_with(&app, "apple").is_none(),
+        "{:#?}",
+        screen_rows(&app)
+    );
+    let fruit = row_with(&app, "fruit").unwrap_or_default();
+    assert!(fruit.contains("[~]"), "{fruit}");
+    assert!(
+        row_with(&app, "→ opens").is_some(),
+        "{:#?}",
+        screen_rows(&app)
+    );
+
+    press(&mut app, "right");
+    let apple = row_with(&app, "apple").unwrap_or_default();
+    let pear = row_with(&app, "pear").unwrap_or_default();
+    assert!(
+        apple.contains("[x]") && pear.contains("[ ]"),
+        "{apple}\n{pear}"
+    );
+    // Left on an item goes up to its branch; on an open branch it closes it.
+    press(&mut app, "down down left left");
+    assert!(row_with(&app, "pear").is_none(), "{:#?}", screen_rows(&app));
+    assert!(row_with(&app, "water").is_some());
+    press(&mut app, "down right");
+    assert!(
+        row_with(&app, "pear").is_none(),
+        "a leaf has nothing to open"
+    );
+}
+
+#[test]
+fn enter_on_a_branch_switches_it_over_its_items() {
+    use rig_harness::pick::Ticked;
+
+    let (mut app, _) = view_app();
+    let entity = app.world_mut().spawn(tree()).id();
+    app.update();
+    let ticked = |app: &App| app.world().get::<Ticked>(entity).cloned();
+    // Mixed: Enter turns the branch off and leaves its items' own ticks.
+    press(&mut app, "enter");
+    assert_eq!(ticked(&app), Some(Ticked(vec![1, 3])));
+    // Off: Enter turns it back on, with its items as they were.
+    press(&mut app, "enter");
+    assert_eq!(ticked(&app), Some(Ticked(vec![0, 1, 3])));
+    // On with none of its items on: Enter turns every item on.
+    press(&mut app, "right down enter up enter");
+    assert_eq!(ticked(&app), Some(Ticked(vec![0, 1, 2, 3])));
+    // All on: Enter turns the branch off.
+    press(&mut app, "enter");
+    assert_eq!(ticked(&app), Some(Ticked(vec![1, 2, 3])));
+    // An item under a branch that is off changes only itself.
+    press(&mut app, "down down enter");
+    assert_eq!(ticked(&app), Some(Ticked(vec![1, 3])));
+}
+
+#[test]
+fn typing_finds_items_in_folded_branches_and_shows_them_under_their_branch() {
+    use crate::TuiTestScreen;
+
+    let (mut app, _) = view_app();
+    app.insert_resource(TuiTestScreen::new(80, 24));
+    let entity = app.world_mut().spawn(tree()).id();
+    app.update();
+    type_text(&mut app, "pear");
+    let rows = screen_rows(&app);
+    let fruit = line_of(&rows, "fruit");
+    let pear = line_of(&rows, "[ ] pear");
+    assert!(
+        fruit.is_some() && pear > fruit && line_of(&rows, "apple").is_none(),
+        "{rows:#?}"
+    );
+    // The found item is the one selected and ticked.
+    press(&mut app, "down enter");
+    let ticked = app
+        .world()
+        .get::<rig_harness::pick::Ticked>(entity)
+        .cloned();
+    assert_eq!(ticked, Some(rig_harness::pick::Ticked(vec![0, 1, 2, 3])));
+}
+
+#[test]
+fn right_and_left_show_and_hide_more_in_a_picker_without_a_tree() {
+    use crate::TuiTestScreen;
+
+    let (mut app, _) = view_app();
+    app.insert_resource(TuiTestScreen::new(80, 24));
+    let mut picker = Picker::new("Model").item("gpt", "model gpt");
+    if let Some(item) = picker.items.last_mut() {
+        item.more = Some("a model of the provider openai".to_owned());
+    }
+    app.world_mut().spawn(picker);
+    app.update();
+    assert!(row_with(&app, "openai").is_none());
+    press(&mut app, "right");
+    assert!(
+        row_with(&app, "openai").is_some(),
+        "{:#?}",
+        screen_rows(&app)
+    );
+    press(&mut app, "left");
+    assert!(
+        row_with(&app, "openai").is_none(),
+        "{:#?}",
+        screen_rows(&app)
+    );
+}
+
+#[test]
+fn an_unticked_branch_runs_none_of_its_items_commands_and_keeps_their_ticks() {
+    let (mut app, _) = view_app();
+    app.init_resource::<Reported>()
+        .init_resource::<Ran>()
+        .add_observer(report)
+        .add_command(
+            "note",
+            "Notes its arguments",
+            |In(args): In<CommandArgs>, mut ran: ResMut<Ran>| {
+                ran.0.push(args.args);
+            },
+        );
+    let (mut picker, _) = tree();
+    for item in &mut picker.items {
+        item.command = format!("note {}", item.label);
+    }
+    app.world_mut().spawn(picker);
+    app.update();
+    // Tab on the folded, mixed branch turns it off; Enter answers.
+    press(&mut app, "tab enter");
+    assert_eq!(
+        app.world().resource::<Reported>().0,
+        [Some(Chosen::items([1, 3]))]
+    );
+    assert_eq!(app.world().resource::<Ran>().0, ["water"]);
+}
+
+#[test]
+fn typing_or_pasting_selects_the_first_item_found_not_the_branch_above_it() {
+    use rig_harness::pick::Ticked;
+
+    for paste in [false, true] {
+        let (mut app, _) = view_app();
+        let entity = app.world_mut().spawn(tree()).id();
+        app.update();
+        // "r" finds the branch fruit and pear under it, and water: Enter ticks pear.
+        if paste {
+            let pasted = crossterm::event::Event::Paste("r".to_owned());
+            push(&mut app, crate::KeyInput::Event(pasted));
+            app.update();
+        } else {
+            type_text(&mut app, "r");
+        }
+        press(&mut app, "enter");
+        let ticked = app.world().get::<Ticked>(entity).cloned();
+        assert_eq!(ticked, Some(Ticked(vec![0, 1, 2, 3])), "pasted: {paste}");
+    }
+}
+
+/// A picker with a tree whose items run `note <label>`: `fruit` holding
+/// `apple`, none ticked, of several when `multiple`.
+fn noting_tree(app: &mut App, multiple: bool) {
+    app.init_resource::<Ran>().add_command(
+        "note",
+        "Notes its arguments",
+        |In(args): In<CommandArgs>, mut ran: ResMut<Ran>| {
+            ran.0.push(args.args);
+        },
+    );
+    let mut picker = Picker::new("Fruit");
+    if multiple {
+        picker = picker.multiple();
+    }
+    picker.items = vec![
+        PickItem::new("fruit", "note fruit"),
+        PickItem {
+            parent: Some(0),
+            ..PickItem::new("apple", "note apple")
+        },
+    ];
+    app.world_mut().spawn(picker);
+    app.update();
+}
+
+#[test]
+fn enter_on_an_item_under_a_branch_runs_its_command_in_a_picker_of_one() {
+    let (mut app, _) = view_app();
+    noting_tree(&mut app, false);
+    press(&mut app, "right down enter");
+    assert_eq!(app.world().resource::<Ran>().0, ["apple"]);
+}
+
+#[test]
+fn enter_on_an_item_under_a_branch_runs_its_command_with_nothing_ticked() {
+    let (mut app, _) = view_app();
+    noting_tree(&mut app, true);
+    press(&mut app, "right down enter");
+    assert_eq!(app.world().resource::<Ran>().0, ["apple"]);
+}
+
+#[test]
+fn a_picker_filled_again_keeps_the_row_selected_among_rows_of_one_label() {
+    use rig_harness::pick::Ticked;
+
+    let (mut app, _) = view_app();
+    let item = |parent: Option<usize>| PickItem {
+        parent,
+        checked: true,
+        ..PickItem::new("rig-foo", "")
+    };
+    let mut picker = Picker::new("Plugins").multiple();
+    picker.items = vec![item(None), item(Some(0)), item(None)];
+    let keys = ChoiceKeys(vec![(KeyCode::Enter, ChoiceAction::Tick)]);
+    let entity = app.world_mut().spawn((picker.clone(), keys)).id();
+    app.update();
+    let refill = |app: &mut App, detail: &str| {
+        let mut again = picker.clone();
+        for item in &mut again.items {
+            item.detail = Some(detail.to_owned());
+        }
+        app.world_mut().entity_mut(entity).insert(again);
+        app.update();
+    };
+    // The branch's plugin, of the branch's label, ticked and filled again
+    // as `/plugins` does, stays selected.
+    press(&mut app, "right down enter");
+    refill(&mut app, "- off");
+    press(&mut app, "enter");
+    refill(&mut app, "on");
+    let ticked = app.world().get::<Ticked>(entity).cloned();
+    assert_eq!(ticked, Some(Ticked(vec![0, 1, 2])));
+    assert_eq!(
+        app.world()
+            .get::<rig_harness::pick::Highlighted>(entity)
+            .copied(),
+        Some(rig_harness::pick::Highlighted(1))
+    );
+}
+
+/// A picker filled again with an item more above the ticked ones keeps the
+/// ticks and the open branch on their items, not on their places.
+#[test]
+fn a_picker_filled_again_keeps_its_ticks_and_open_branches_on_their_items() {
+    let (mut app, _) = view_app();
+    let filled = |first: &[&str]| {
+        let item = |label: &str, parent: Option<usize>| PickItem {
+            parent,
+            ..PickItem::new(label, format!("run {label}"))
+        };
+        let mut picker = Picker::new("Plugins").multiple();
+        picker.items = first.iter().map(|label| item(label, None)).collect();
+        let fruit = picker.items.len();
+        let under = [item("apple", Some(fruit)), item("pear", Some(fruit))];
+        picker.items.push(item("fruit", None));
+        picker.items.extend(under);
+        picker
+    };
+    let picker = app.world_mut().spawn(filled(&["water"])).id();
+    app.update();
+    // Open the branch and tick the pear under it.
+    press(&mut app, "down right down down tab");
+    let state = |app: &App| {
+        let state = app.world().get::<PickerInput>(picker);
+        state.map(|state| (state.ticked.clone(), state.open.clone()))
+    };
+    assert_eq!(state(&app), Some((vec![3], vec![1])));
+    let more = filled(&["bread", "water"]);
+    app.world_mut().entity_mut(picker).insert(more);
+    app.update();
+    assert_eq!(state(&app), Some((vec![4], vec![2])));
+    // An item gone takes its tick with it.
+    let mut fewer = filled(&["water"]);
+    fewer.items.pop();
+    app.world_mut().entity_mut(picker).insert(fewer);
+    app.update();
+    assert_eq!(state(&app), Some((vec![], vec![1])));
+}
+
+/// A picker filled again finds each ticked item once: two alike keep two
+/// ticks, items that share a command are told apart by their labels, and
+/// a label never stands for the command of an item gone.
+#[test]
+fn a_picker_filled_again_finds_each_ticked_item_once() {
+    let (mut app, _) = view_app();
+    let filled = |items: &[(&str, &str)]| {
+        let mut picker = Picker::new("Plugins").multiple();
+        let items = items.iter();
+        picker.items = (items.map(|(label, command)| PickItem::new(*label, *command))).collect();
+        picker
+    };
+    let ticked = |app: &mut App, was: &[(&str, &str)], keys: &str, now: &[(&str, &str)]| {
+        let picker = app.world_mut().spawn(filled(was)).id();
+        app.update();
+        press(app, keys);
+        app.world_mut().entity_mut(picker).insert(filled(now));
+        app.update();
+        let state = app.world().get::<PickerInput>(picker);
+        let ticked = state.map(|state| state.ticked.clone());
+        app.world_mut().entity_mut(picker).despawn();
+        app.update();
+        ticked
+    };
+    let alike = [("x", ""), ("x", "")];
+    let more = [("new", ""), ("x", ""), ("x", "")];
+    assert_eq!(
+        ticked(&mut app, &alike, "tab down tab", &more),
+        Some(vec![1, 2])
+    );
+    assert_eq!(ticked(&mut app, &alike, "tab", &more), Some(vec![1]));
+    let shared = [("first", "run"), ("second", "run")];
+    let above = [("other", "walk"), ("first", "run"), ("second", "run")];
+    assert_eq!(ticked(&mut app, &shared, "down tab", &above), Some(vec![2]));
+    let renamed = [("other", "walk"), ("first", "run"), ("2nd", "run")];
+    assert_eq!(
+        ticked(&mut app, &shared, "down tab", &renamed),
+        Some(vec![2])
+    );
+    let gone = [("x", "")];
+    assert_eq!(ticked(&mut app, &[("a", "x")], "tab", &gone), Some(vec![]));
+}
+
+/// A question of choices only that takes the place of one answered in the
+/// input, one shown beside the work too, is picked over the transcript
+/// with Enter, and the input has the draft back.
+#[test]
+fn a_choice_question_taking_the_place_of_one_in_the_input_is_picked() {
+    use rig_ecs::stage::SupersededBy;
+
+    use crate::tests::{input, typed};
+
+    let which = Ask::new("Which?")
+        .with(Choice::new("yes", "A"))
+        .with(Choice::new("b", "B"));
+    for new in [which, Ask::yes_no("Continue?").inline()] {
+        let (mut app, agent) = view_app();
+        app.init_resource::<Answered>().add_observer(record_answers);
+        type_text(&mut app, "my draft");
+        let old = Ask::new("Title?").initial("Fix the parser");
+        let old = app.world_mut().spawn((old, ForAgent(agent))).id();
+        app.update();
+        assert_eq!(typed(&app), "Fix the parser");
+        let title = new.title.clone();
+        let new = app.world_mut().spawn((new, ForAgent(agent))).id();
+        app.world_mut().entity_mut(old).insert(SupersededBy(new));
+        app.update();
+        let state = app.world().get::<PickerInput>(new);
+        assert_eq!(state.map(PickerInput::in_input), Some(false), "{title}");
+        assert_eq!(input(&app).answering(), None, "{title}");
+        assert_eq!(typed(&app), "my draft", "{title}");
+        press(&mut app, "enter");
+        let answer = Some(Answer::choice("yes".to_owned()));
+        let answered = app.world().resource::<Answered>().0.last().cloned();
+        assert_eq!(answered, Some((title, answer)));
+        assert_eq!(typed(&app), "my draft");
+    }
+}
+
+/// A question answered in the input that takes the place of one picked
+/// over the transcript takes the input with its own text, and Enter
+/// answers it with that.
+#[test]
+fn a_question_in_the_input_taking_the_place_of_a_choice_question_takes_the_input() {
+    use rig_ecs::stage::SupersededBy;
+
+    use crate::tests::{input, typed};
+
+    let (mut app, agent) = view_app();
+    app.init_resource::<Answered>().add_observer(record_answers);
+    type_text(&mut app, "my draft");
+    let old = app.world_mut();
+    let old = old.spawn((Ask::yes_no("Continue?"), ForAgent(agent))).id();
+    app.update();
+    let new = Ask::new("Title?").initial("Fix the parser");
+    let new = app.world_mut().spawn((new, ForAgent(agent))).id();
+    app.world_mut().entity_mut(old).insert(SupersededBy(new));
+    app.update();
+    let state = app.world().get::<PickerInput>(new);
+    assert_eq!(state.map(PickerInput::in_input), Some(true));
+    assert_eq!(input(&app).answering(), Some(new));
+    assert_eq!(typed(&app), "Fix the parser");
+    press(&mut app, "enter");
+    let answer = Some(Answer::text("Fix the parser"));
+    let answered = app.world().resource::<Answered>().0.last().cloned();
+    assert_eq!(answered, Some(("Title?".to_owned(), answer)));
+    assert_eq!(typed(&app), "my draft");
+}
+
+/// Gives the answer of the question the main input answers to `editor`
+/// instead.
+fn hold_in(app: &mut App, editor: Entity, ask: Entity, initial: &str) {
+    crate::tests::edit(app, Editor::drop_question);
+    if let Some(mut editor) = app.world_mut().get_mut::<Editor>(editor) {
+        editor.answer(ask, initial);
+    }
+}
+
+/// A question in the input whose editor is gone, such as a closed panel's,
+/// goes to the main input, which keeps its draft for when it is answered.
+#[test]
+fn a_question_whose_editor_is_gone_goes_to_the_main_input() {
+    use crate::tests::{input, typed};
+
+    let (mut app, agent) = view_app();
+    type_text(&mut app, "my draft");
+    let panel = app.world_mut().spawn(Editor::default()).id();
+    let ask = Ask::new("Title?").initial("Fix the parser");
+    let ask = app.world_mut().spawn((ask, ForAgent(agent))).id();
+    app.update();
+    hold_in(&mut app, panel, ask, "Fix the parser");
+    app.update();
+    assert_eq!(typed(&app), "my draft");
+    app.world_mut().entity_mut(panel).despawn();
+    app.update();
+    assert_eq!(input(&app).answering(), Some(ask));
+    assert_eq!(typed(&app), "Fix the parser");
+    press(&mut app, "enter");
+    assert!(app.world().get::<Outcome>(ask).is_some());
+    assert_eq!(typed(&app), "my draft");
+}
+
+/// A question in a panel's editor that is answered elsewhere leaves that
+/// editor with its own text, answering nothing.
+#[test]
+fn a_question_closed_elsewhere_leaves_no_editor_answering_it() {
+    let (mut app, agent) = view_app();
+    let mut search = Editor::default();
+    search.set("my search");
+    let panel = app.world_mut().spawn(search).id();
+    let ask = Ask::new("Title?").initial("Fix the parser");
+    let ask = app.world_mut().spawn((ask, ForAgent(agent))).id();
+    app.update();
+    hold_in(&mut app, panel, ask, "Fix the parser");
+    app.update();
+    let held = |app: &App| {
+        let editor = app.world().get::<Editor>(panel);
+        editor.map(|editor| (editor.answering(), editor.text().to_owned()))
+    };
+    assert_eq!(held(&app), Some((Some(ask), "Fix the parser".to_owned())));
+    let elsewhere = Outcome::custom("answered elsewhere");
+    app.world_mut().entity_mut(ask).insert(elsewhere);
+    app.update();
+    assert_eq!(held(&app), Some((None, "my search".to_owned())));
+}
+
+#[test]
+fn r1_a_narrow_branch_picker_is_not_painted_over_by_its_conversation_preview() {
+    use rig_core::completion::Message;
+    use rig_harness::pick::PickPreview;
+
+    let (mut app, _) = view_app();
+    app.insert_resource(crate::TuiTestScreen::new(80, 30));
+    let mut picker = Picker::new("Session branches").item("the current branch tip", "");
+    picker.open_all = true;
+    let preview = PickPreview::Conversation {
+        conversation: rig_core::conversation::Conversation::from_messages([Message::user(
+            "preview-only transcript",
+        )]),
+        at: None,
+    };
+    app.world_mut().spawn((picker, preview));
+    app.update();
+    app.update();
+    let screen = screen_rows(&app).join("\n");
+    assert!(screen.contains("the current branch tip"), "{screen}");
+    assert!(!screen.contains("preview-only transcript"), "{screen}");
 }

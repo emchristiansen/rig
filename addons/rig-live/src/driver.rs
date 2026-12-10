@@ -5,7 +5,7 @@
 use bytes::Bytes;
 
 use rig_core::error::ProviderError;
-use rig_core::http_client::{self, HttpClientExt, LazyBody};
+use rig_core::http_client::{self, HttpClientExt, RequestBody};
 
 use crate::chatgpt::{LiveCalls, RealtimeCall, SessionConfig, decode_created_call};
 use crate::openai::{
@@ -33,12 +33,11 @@ impl LiveCalls {
         }
         let request_id_header = self.request_id_header();
         let response = http
-            .send::<_, Bytes>(request)
+            .send(request.map(|body| RequestBody::from(Bytes::from(body))))
             .await
             .map_err(|error| reply_error(error, request_id_header))?;
         let (parts, body) = response.into_parts();
-        let body: LazyBody<Bytes> = body;
-        let body = body
+        let body = http_client::read_all(body)
             .await
             .map_err(|error| reply_error(error, request_id_header))?;
         if !parts.status.is_success() {
@@ -88,7 +87,10 @@ impl PublicLiveSessions {
                 .await
                 .map_err(LiveApiError::Request)?;
         }
-        let response = match http.send::<_, Bytes>(request).await {
+        let response = match http
+            .send(request.map(|body| RequestBody::from(Bytes::from(body))))
+            .await
+        {
             Ok(response) => response,
             Err(http_client::Error::InvalidStatusCodeWithDetails {
                 status,
@@ -108,8 +110,7 @@ impl PublicLiveSessions {
         };
         let (parts, body) = response.into_parts();
         let head = self.reply_head(parts.status, parts.headers);
-        let body: LazyBody<Bytes> = body;
-        let body = match body.await {
+        let body = match http_client::read_all(body).await {
             Ok(bytes) => ReplyBody::Received(bytes.to_vec()),
             Err(http_client::Error::InvalidStatusCodeWithDetails { body, .. }) => {
                 ReplyBody::TransportText(body)

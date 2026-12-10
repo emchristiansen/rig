@@ -6,12 +6,13 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use ignore::overrides::OverrideBuilder;
 use rig_core::tool::{FileChange, content_hash};
 
 use crate::fs::Previous;
 use crate::process::{Launcher, Process, Spawn};
-use crate::workspace::{Contents, Excerpt, Listing, Stat, Workspace, excerpt_of};
+use crate::workspace::{
+    Contents, Excerpt, Listed, Listing, Stat, Workspace, excerpt_of, globbed, not_a_file, read_only,
+};
 
 /// A [`Workspace`] over another that reads through to it and keeps every
 /// write, removal and rename to itself: run a file tool on it to learn what
@@ -119,11 +120,30 @@ impl Overlay {
                 .map(|contents| contents.bytes.into()),
         }
     }
+
+    /// Keeps `bytes` as `to`, refused where `to` is a directory, another
+    /// kind of file or read-only.
+    fn write_arc(&self, to: &Path, bytes: impl Into<Arc<[u8]>>) -> io::Result<()> {
+        match self.stat(to)? {
+            Stat::Dir | Stat::Other => Err(not_a_file()),
+            Stat::File {
+                read_only: true, ..
+            } => Err(read_only()),
+            Stat::File { .. } | Stat::Missing => {
+                self.keep(to, Some(bytes.into()));
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Workspace for Overlay {
     fn host(&self) -> Option<&str> {
         self.inner.host()
+    }
+
+    fn host_for(&self, path: &Path) -> Option<&str> {
+        self.inner.host_for(path)
     }
 
     fn stat(&self, path: &Path) -> io::Result<Stat> {
@@ -170,22 +190,7 @@ impl Workspace for Overlay {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        match self.stat(path)? {
-            Stat::Dir | Stat::Other => Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "not a regular file",
-            )),
-            Stat::File {
-                read_only: true, ..
-            } => Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "the file is read-only; leave it unchanged or ask the user",
-            )),
-            Stat::File { .. } | Stat::Missing => {
-                self.keep(path, Some(bytes.into()));
-                Ok(())
-            }
-        }
+        self.write_arc(path, bytes)
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
@@ -199,10 +204,14 @@ impl Workspace for Overlay {
         }
     }
 
+    /// Kept as a [`write`](Workspace::write) of `to`, refused as one, then a
+    /// removal of `from`; onto itself it changes nothing.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let bytes = self.bytes(from)?;
-        self.keep(to, Some(bytes));
-        self.keep(from, None);
+        if from != to {
+            self.write_arc(to, bytes)?;
+            self.keep(from, None);
+        }
         Ok(())
     }
 
@@ -217,21 +226,19 @@ impl Workspace for Overlay {
     /// The files under it, as listed there, without those removed here,
     /// then the files created here that `listing` keeps by their names
     /// ([`Listing::keeps`]; ignore files are not read for them).
-    fn files(&self, root: &Path, glob: Option<&str>, listing: Listing) -> io::Result<Vec<PathBuf>> {
-        let listed = self.inner.files(root, glob, listing)?;
-        let matcher = glob
-            .map(|glob| OverrideBuilder::new(root).add(glob)?.build())
-            .transpose()
-            .map_err(|error| {
-                io::Error::new(ErrorKind::InvalidInput, format!("bad glob: {error}"))
-            })?;
+    fn files(&self, root: &Path, glob: Option<&str>, listing: Listing) -> io::Result<Listed> {
+        let Listed {
+            files: listed,
+            failed,
+        } = self.inner.files(root, glob, listing)?;
+        let matcher = glob.map(|glob| globbed(root, glob)).transpose()?;
         let kept = self.kept().clone();
         let removed = |path: &PathBuf| {
             kept.iter()
                 .any(|(kept, bytes)| kept == path && bytes.is_none())
         };
         let created = kept.iter().filter_map(|(path, bytes)| {
-            let visible = listing.keeps(path.strip_prefix(root).ok()?);
+            let visible = listing.keeps(path.strip_prefix(root).ok()?, false);
             let matches = matcher
                 .as_ref()
                 .is_none_or(|matcher| matcher.matched(path, false).is_whitelist());
@@ -243,7 +250,7 @@ impl Workspace for Overlay {
             .cloned()
             .collect();
         files.extend(created);
-        Ok(files)
+        Ok(Listed { files, failed })
     }
 
     fn spawn(

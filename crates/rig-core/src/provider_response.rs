@@ -8,34 +8,44 @@
 //! ```
 use http::StatusCode;
 
+use crate::error::FailureClass;
+
 /// A raw provider error body with captured transport metadata.
 /// Callers must supply the provider's actual payload, not a generated diagnostic.
 /// Serialization omits headers and route; deserialization restores them as `None`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename = "ProviderResponseErrorWire")]
 pub struct ProviderResponseError {
     /// HTTP status of the provider response, when it was captured alongside the body.
+    #[serde(default, with = "status_u16")]
     pub status: Option<StatusCode>,
     /// Raw response body as returned by the provider.
     pub body: String,
     /// Transport request ID from response headers or SDK metadata, when captured.
     pub provider_request_id: Option<String>,
     /// Captured response headers, including rate-limit metadata. `None` means
-    /// not captured, rather than an empty header set. Omitted during serialization.
+    /// not captured, rather than an empty header set. Volatile transport
+    /// headers are excluded from serialization to keep replay records stable.
+    #[serde(skip)]
     pub headers: Option<http::HeaderMap>,
     /// The provider's own machine-readable code for the failure, when the
     /// transport reported one apart from the body: a gRPC status code name
     /// (`UNAVAILABLE`), an AWS exception type (`ThrottlingException`).
     /// `None` when the reply carried only a status and a body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// Transport retry hint, used when neither a non-success status nor a
     /// known provider code decides; refusals are never retryable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transient: Option<bool>,
     /// Whether this error represents a content refusal. Refusals are never
     /// retryable; refusal content in a successful model answer is separate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refusal: bool,
     /// The provider and request path the reply answered, when the operation
     /// records them for diagnostics (model listing does). Omitted during
     /// serialization.
+    #[serde(skip)]
     pub route: Option<String>,
 }
 
@@ -99,33 +109,71 @@ impl ProviderResponseError {
         self
     }
 
-    /// Replaces the transport retry hint. A refusal, a non-success HTTP
-    /// status, and a provider code the table knows each outrank it.
+    /// Replaces the transport retry hint. A refusal, a provider code the
+    /// table knows and a non-success HTTP status each outrank it.
     pub fn with_transient(mut self, transient: Option<bool>) -> Self {
         self.transient = transient;
         self
     }
 
-    /// Whether the same request may reasonably be sent again, decided in
-    /// this order: a refusal never is; a non-success HTTP status decides
-    /// through [`crate::error::retryable_status`]; then a provider code the
-    /// one table knows (the explicit [`Self::code`], else the code the body's
-    /// error envelope names); then the `transient` hint; otherwise not.
+    /// Whether the same request may reasonably be sent again: whether its
+    /// [`failure_class`](Self::failure_class) is transient.
+    pub fn is_retryable(&self) -> bool {
+        self.failure_class().is_transient()
+    }
+
+    /// What this reply means, decided in this order: a refusal is
+    /// [`FailureClass::Refusal`]; a provider code the one table (`CODES`)
+    /// classes as final or an overflow decides whatever the status, as a
+    /// spent quota answers 429 (the explicit [`Self::code`], else the code
+    /// the body's error envelope names, which also outranks an explicit
+    /// transient code); a non-success HTTP status decides, named more closely
+    /// by a code on the same side of retrying; then a code; then the number
+    /// the envelope names, read as a status; then a `transient` hint is
+    /// [`FailureClass::Transport`]; otherwise [`FailureClass::Final`]. A class
+    /// that is not transient is [`FailureClass::ContextOverflow`] when the
+    /// status is 413 or the body says the context is full.
     ///
     /// The body is read on every call, so the same envelope gets the same
     /// verdict from every decoder and transport, streamed or unary.
-    pub fn is_retryable(&self) -> bool {
+    pub fn failure_class(&self) -> FailureClass {
         if self.refusal {
-            return false;
+            return FailureClass::Refusal;
         }
-        if let Some(status) = self.status.filter(|status| !status.is_success()) {
-            return crate::error::retryable_status(Some(status.as_u16()));
-        }
-        let known = match &self.code {
-            Some(code) => Envelope::default().named(code).verdict(),
-            None => self.located(|envelope| envelope.verdict()),
+        let envelope = self
+            .located(|envelope| Some((envelope.class(), envelope.http_status())))
+            .unwrap_or_default();
+        let (named, number) = match self.code.as_deref().map(classify_code) {
+            // A transport's own label, such as Codex's `server_error` beside
+            // a spent quota, yields to a final code the body names.
+            Some(explicit) => {
+                let mut named = [explicit, envelope.0].into_iter().flatten();
+                let decisive = named.find(|class| outranks_status(*class));
+                (decisive.or(explicit), None)
+            }
+            None => envelope,
         };
-        known.or(self.transient).unwrap_or(false)
+        let class = match (named, self.status.filter(|status| !status.is_success())) {
+            (Some(class), _) if outranks_status(class) => class,
+            (named, Some(status)) => {
+                let by_status = classify_status(status.as_u16()).unwrap_or(FailureClass::Final);
+                named
+                    .filter(|class| class.is_transient() == by_status.is_transient())
+                    .unwrap_or(by_status)
+            }
+            (named, None) => named
+                .or_else(|| number.and_then(classify_status))
+                .or_else(|| (self.transient == Some(true)).then_some(FailureClass::Transport))
+                .unwrap_or(FailureClass::Final),
+        };
+        let overflow = || {
+            self.status == Some(StatusCode::PAYLOAD_TOO_LARGE)
+                || crate::error::says_context_overflow(&self.body)
+        };
+        if !class.is_transient() && overflow() {
+            return FailureClass::ContextOverflow;
+        }
+        class
     }
 
     /// Returns the explicit code, else the code the body's error envelope
@@ -153,6 +201,10 @@ impl ProviderResponseError {
     fn located<T>(&self, f: impl FnOnce(Envelope<'_>) -> Option<T>) -> Option<T> {
         let doc: serde_json::Value = serde_json::from_str(&self.body).ok()?;
         delivered(&doc).and_then(f)
+    }
+
+    pub(crate) fn delivered_error(doc: &serde_json::Value) -> Option<&serde_json::Value> {
+        delivered(doc)?.error
     }
 
     /// Attach the transport request id the failed response reported.
@@ -187,55 +239,24 @@ impl std::fmt::Display for ProviderResponseError {
 
 impl std::error::Error for ProviderResponseError {}
 
-/// Serialized error metadata with numeric HTTP status and no headers.
-/// Volatile transport headers are excluded to keep replay records stable.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProviderResponseErrorWire {
-    status: Option<u16>,
-    body: String,
-    provider_request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    transient: Option<bool>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    refusal: bool,
-}
+mod status_u16 {
+    use http::StatusCode;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
-impl serde::Serialize for ProviderResponseError {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        ProviderResponseErrorWire {
-            status: self.status.map(|status| status.as_u16()),
-            body: self.body.clone(),
-            provider_request_id: self.provider_request_id.clone(),
-            code: self.code.clone(),
-            transient: self.transient,
-            refusal: self.refusal,
-        }
-        .serialize(serializer)
+    pub(super) fn serialize<S: Serializer>(
+        status: &Option<StatusCode>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        status.map(|status| status.as_u16()).serialize(serializer)
     }
-}
 
-impl<'de> serde::Deserialize<'de> for ProviderResponseError {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error as _;
-        let wire = ProviderResponseErrorWire::deserialize(deserializer)?;
-        let status = wire
-            .status
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<StatusCode>, D::Error> {
+        Option::<u16>::deserialize(deserializer)?
             .map(StatusCode::from_u16)
             .transpose()
-            .map_err(D::Error::custom)?;
-        Ok(Self {
-            status,
-            body: wire.body,
-            provider_request_id: wire.provider_request_id,
-            headers: None,
-            code: wire.code,
-            transient: wire.transient,
-            refusal: wire.refusal,
-            route: None,
-        })
+            .map_err(D::Error::custom)
     }
 }
 
@@ -252,44 +273,75 @@ struct Envelope<'a> {
     nested: bool,
 }
 
-/// The error `doc` carries, where [`envelope`] locates it, and whether it
-/// nests in the document rather than being the document itself.
-pub(crate) fn located_error(doc: &serde_json::Value) -> Option<(&serde_json::Value, bool)> {
-    envelope(doc).and_then(|envelope| Some((envelope.error?, envelope.nested)))
+/// The one provider code → failure class table, matched in any case, for
+/// every transport: HTTP envelopes, gRPC status names, AWS exception types.
+/// gRPC `INTERNAL` stays out, as its transports have always left it.
+const CODES: &[(&str, FailureClass)] = &[
+    ("overloaded", FailureClass::Overloaded),
+    ("overloaded_error", FailureClass::Overloaded),
+    ("api_error", FailureClass::Overloaded),
+    ("server_error", FailureClass::Overloaded),
+    ("server_is_overloaded", FailureClass::Overloaded),
+    ("unavailable", FailureClass::Overloaded),
+    ("ServiceUnavailableException", FailureClass::Overloaded),
+    ("InternalServerException", FailureClass::Overloaded),
+    ("ModelNotReadyException", FailureClass::Overloaded),
+    ("rate_limit_error", FailureClass::RateLimited),
+    ("rate_limit_exceeded", FailureClass::RateLimited),
+    ("usage_limit_reached", FailureClass::RateLimited),
+    ("too_many_requests", FailureClass::RateLimited),
+    ("slow_down", FailureClass::RateLimited),
+    ("resource_exhausted", FailureClass::RateLimited),
+    ("ThrottlingException", FailureClass::RateLimited),
+    ("deadline_exceeded", FailureClass::Timeout),
+    ("ModelTimeoutException", FailureClass::Timeout),
+    ("aborted", FailureClass::Transport),
+    ("ModelStreamErrorException", FailureClass::Transport),
+    ("insufficient_quota", FailureClass::Final),
+    ("quota_exceeded", FailureClass::Final),
+    ("billing_hard_limit_reached", FailureClass::Final),
+    ("invalid_prompt", FailureClass::Final),
+    ("context_length_exceeded", FailureClass::ContextOverflow),
+    ("authentication_error", FailureClass::Auth),
+    ("permission_error", FailureClass::Auth),
+    ("invalid_api_key", FailureClass::Auth),
+    ("unauthenticated", FailureClass::Auth),
+    ("permission_denied", FailureClass::Auth),
+    // Rig's own code for a context cache that is gone, whatever its reply says.
+    (CACHE_EXPIRED, FailureClass::Final),
+];
+
+/// The code a report of an expired context cache carries.
+pub(crate) const CACHE_EXPIRED: &str = "cached_content_expired";
+
+/// Whether a code of `class` decides whatever the HTTP status says: a
+/// final failure or an overflow, which no retry or new credentials cure.
+const fn outranks_status(class: FailureClass) -> bool {
+    matches!(class, FailureClass::Final | FailureClass::ContextOverflow)
 }
 
-/// Codes naming a transient condition, in any case, from every transport:
-/// HTTP envelopes, gRPC status names, AWS exception types.
-const TRANSIENT: &[&str] = &[
-    "overloaded",
-    "overloaded_error",
-    "api_error",
-    "rate_limit_error",
-    "rate_limit_exceeded",
-    "too_many_requests",
-    "server_error",
-    "server_is_overloaded",
-    "slow_down",
-    "unavailable",
-    "resource_exhausted",
-    "deadline_exceeded",
-    "aborted",
-    "ThrottlingException",
-    "ServiceUnavailableException",
-    "InternalServerException",
-    "ModelNotReadyException",
-    "ModelTimeoutException",
-    "ModelStreamErrorException",
-];
+/// The class [`CODES`] gives `code`, whatever its case.
+pub(crate) fn classify_code(code: &str) -> Option<FailureClass> {
+    CODES
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(code))
+        .map(|&(_, class)| class)
+}
 
-/// Codes naming a condition the same request meets again.
-const FINAL: &[&str] = &[
-    "insufficient_quota",
-    "quota_exceeded",
-    "billing_hard_limit_reached",
-    "context_length_exceeded",
-    "invalid_prompt",
-];
+/// The class of a non-success HTTP status, `None` outside 400..=599. The
+/// transient ones are those [`crate::error::retryable_status`] retries.
+pub(crate) const fn classify_status(status: u16) -> Option<FailureClass> {
+    Some(match status {
+        401 | 403 => FailureClass::Auth,
+        408 | 504 => FailureClass::Timeout,
+        413 => FailureClass::ContextOverflow,
+        425 => FailureClass::Transport,
+        429 => FailureClass::RateLimited,
+        500..=599 => FailureClass::Overloaded,
+        400..=499 => FailureClass::Final,
+        _ => return None,
+    })
+}
 
 /// The one reader of where a provider puts its error. In order: the
 /// Responses `response.failed` nesting (`response.error`); a top-level
@@ -333,11 +385,6 @@ fn delivered(doc: &serde_json::Value) -> Option<Envelope<'_>> {
 }
 
 impl<'a> Envelope<'a> {
-    fn named(mut self, name: &'a str) -> Self {
-        self.name = Some(name);
-        self
-    }
-
     fn of(error: &'a serde_json::Value, fields: &[&str], nested: bool) -> Self {
         let values = || fields.iter().filter_map(|field| error.get(field));
         Self {
@@ -354,22 +401,9 @@ impl<'a> Envelope<'a> {
         self.name.map(str::to_owned).or_else(number)
     }
 
-    /// The one provider code → retry verdict table, beside
-    /// [`crate::error::retryable_status`]: what the name says, else what
-    /// the number says read as an HTTP status, else nothing. gRPC
-    /// `INTERNAL` stays out, as its transports have always left it.
-    fn verdict(&self) -> Option<bool> {
-        let named = |codes: &[&str]| {
-            let name = self.name.unwrap_or_default();
-            codes.iter().any(|code| code.eq_ignore_ascii_case(name))
-        };
-        let status = || {
-            self.http_status()
-                .map(|s| crate::error::retryable_status(Some(s)))
-        };
-        (named(TRANSIENT).then_some(true))
-            .or_else(|| named(FINAL).then_some(false))
-            .or_else(status)
+    /// The class [`CODES`] gives the name.
+    fn class(&self) -> Option<FailureClass> {
+        self.name.and_then(classify_code)
     }
 
     fn http_status(&self) -> Option<u16> {

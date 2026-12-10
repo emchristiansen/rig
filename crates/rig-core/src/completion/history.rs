@@ -72,6 +72,7 @@ use crate::message::{
     DocumentSourceKind, ImageMediaType, Message, Origin, StopReason, Text, ToolResult,
     ToolResultContent, UserContent,
 };
+use crate::tool::feedback;
 use crate::wasm_compat::WasmCompatSync;
 
 /// What replaces a user image for a model without image input, and another
@@ -168,7 +169,7 @@ pub enum Media<'a> {
     /// Video in a user message.
     Video(&'a crate::message::Video),
     /// A document in a user message.
-    Document(&'a crate::message::Document),
+    Document(&'a crate::message::DocumentContent),
 }
 
 /// The model a request is sent to, as replay sees it. Every completion wire
@@ -201,6 +202,24 @@ pub trait ReplayTarget: std::fmt::Debug + WasmCompatSync {
         request: &crate::completion::CompletionRequest,
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap;
+
+    /// The fields of `fields` this wire cannot send for `request`, each a
+    /// top-level body key with the reason. `fields` is the provider options
+    /// the wire reads: its provider's `"*"` section merged with the section
+    /// of its API. Each one set is reported through the request's
+    /// [`OnUnsupported`](crate::completion::OnUnsupported) policy under the
+    /// name `"<provider>.<section>.<field>"`; a key `fields` does not set is
+    /// ignored. It must not call
+    /// [`options::param`](crate::completion::options::param), which reads
+    /// it. By default every field is sent.
+    fn refused_fields(
+        &self,
+        request: &crate::completion::CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        let _ = (request, fields);
+        Vec::new()
+    }
 
     /// The model facts this wire encodes with: the spec it was connected
     /// to and the catalog that answers for other models. `None`, the
@@ -265,7 +284,8 @@ pub trait ReplayTarget: std::fmt::Debug + WasmCompatSync {
 
     /// Where this wire's items keep a reasoning blob (a signature or an
     /// encrypted copy of the reasoning), as JSON pointers tried in order.
-    /// The reply fold records the first that holds one on the block's
+    /// A `*` step stands for each index of an array. The reply fold
+    /// records the first that holds one on the block's
     /// [`Native`](crate::message::Native). By default there are none.
     fn blob_slots(&self) -> &'static [&'static str] {
         &[]
@@ -299,15 +319,6 @@ pub trait ReplayTarget: std::fmt::Debug + WasmCompatSync {
     fn drops_unbound_items(&self, request: &crate::completion::CompletionRequest) -> bool {
         let _ = request;
         false
-    }
-
-    /// The target `request` is sent to, for a wire that picks its API per
-    /// request. Preparing the request and folding its reply both read the
-    /// target this names, so a turn records the API it was made on. `None`,
-    /// the default, is this target.
-    fn route(&self, request: &crate::completion::CompletionRequest) -> Option<&dyn ReplayTarget> {
-        let _ = request;
-        None
     }
 
     /// Whether the encoder sends a request's documents itself. Otherwise
@@ -818,7 +829,7 @@ pub(crate) fn adapt_stated(
             }
             Message::Assistant(turn) if matches!(turn.stop, Some(StopReason::Aborted(_))) => {
                 landed.extend(dropped_calls(at, turn));
-                shaped.push(stopped(turn));
+                shaped.push(stopped(turn, &results_after(&history, at)));
             }
             // A failed turn is skipped, with the results answering it.
             Message::Assistant(turn)
@@ -1234,23 +1245,21 @@ fn leading_system(history: Vec<Message>) -> Vec<Message> {
     if !has_later_system(&history) {
         return history;
     }
-    let (system, rest): (Vec<Message>, Vec<Message>) = history
-        .into_iter()
-        .partition(|message| matches!(message, Message::System { .. }));
-    let prompt: Vec<String> = system
+    let mut prompt = Vec::new();
+    let rest: Vec<Message> = history
         .into_iter()
         .filter_map(|message| match message {
-            Message::System { content } => Some(content),
-            Message::User { .. } | Message::Assistant(_) => None,
+            Message::System { content } => {
+                prompt.push(content);
+                None
+            }
+            other => Some(other),
         })
         .collect();
-    let mut history = Vec::with_capacity(rest.len() + 1);
-    if !prompt.is_empty() {
-        history.push(Message::system(prompt.join("\n\n")));
-    }
     // Moving a system message out may leave two user messages adjacent.
-    history.extend(merge_users(rest));
-    history
+    std::iter::once(Message::system(prompt.join("\n\n")))
+        .chain(merge_users(rest))
+        .collect()
 }
 
 /// Call ids as the target sends them. Every provider id in the adapted
@@ -1520,16 +1529,32 @@ fn assistant<'a>(
 /// The stopped turn `turn` as the text it had sent, shaped as a reply from
 /// no known model: canonical, blank text dropped, nothing when no text is
 /// left. Its reasoning and calls are dropped, so the results answering them
-/// go too.
-fn stopped(turn: &AssistantMessage) -> Option<Arc<Message>> {
-    let content: Vec<AssistantContent> = turn
+/// go too; each call nothing `answered` is said in a note
+/// ([`feedback::stopped_call_note`]), so the model knows it never ran.
+fn stopped(turn: &AssistantMessage, answered: &HashSet<&CallId>) -> Option<Arc<Message>> {
+    let text = turn
         .content
         .iter()
         .filter(|block| matches!(block, AssistantContent::Text(_)))
         .map(AssistantContent::canonical)
-        .filter(|block| !block.is_blank())
-        .collect();
+        .filter(|block| !block.is_blank());
+    let notes = turn
+        .tool_calls()
+        .filter(|call| !answered.contains(&call.id))
+        .map(|call| AssistantContent::text(feedback::stopped_call_note(call)));
+    let content: Vec<AssistantContent> = text.chain(notes).collect();
     (!content.is_empty()).then(|| Arc::new(Message::Assistant(AssistantMessage::new(content))))
+}
+
+/// The calls the tool results in the message after message `at` of
+/// `history` answer. Only that one is read: a resumed adaption adapts the
+/// last message again, so a turn's look changes only while it is last.
+fn results_after(history: &[Arc<Message>], at: usize) -> HashSet<&CallId> {
+    let next = history.get(at.saturating_add(1)).map(|message| &**message);
+    next.into_iter()
+        .flat_map(Message::results)
+        .map(|result| &result.call)
+        .collect()
 }
 
 /// The hosted uses and results that pair, as (message, block) positions in
@@ -1903,11 +1928,7 @@ fn result_text(result: &ToolResult) -> String {
     let text: Vec<String> = result
         .content
         .iter()
-        .map(|part| match part {
-            ToolResultContent::Text(text) => text.text.clone(),
-            ToolResultContent::Json { value } => value.to_string(),
-            ToolResultContent::Image(_) => TOOL_IMAGE_OMITTED.to_owned(),
-        })
+        .map(|part| part.to_text(TOOL_IMAGE_OMITTED))
         .collect();
     let kind = if result.is_error { "error" } else { "result" };
     format!("[tool {} {kind}] {}", result.name, text.join("\n"))

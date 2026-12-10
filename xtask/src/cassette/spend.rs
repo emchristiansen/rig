@@ -71,7 +71,8 @@ struct Response {
 }
 
 /// Input and output tokens a reply reports, from the last frame that
-/// carries usage.
+/// carries usage. A later frame that reports only output, as Anthropic's
+/// `message_delta` does, gives the output total.
 pub(crate) fn usage(body: &str) -> Option<(u64, u64)> {
     let trimmed = body.trim_start();
     let frames: Vec<Value> = if trimmed.starts_with('{') {
@@ -83,6 +84,7 @@ pub(crate) fn usage(body: &str) -> Option<(u64, u64)> {
             .collect()
     };
     let count = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64);
+    let mut later_output = None;
     frames.iter().rev().find_map(|frame| {
         if let (Some(input), Some(output)) = (
             count(frame, "prompt_eval_count"),
@@ -107,15 +109,29 @@ pub(crate) fn usage(body: &str) -> Option<(u64, u64)> {
             return Some((input, count(usage, "completion_tokens").unwrap_or(0)));
         }
         if let Some(input) = count(usage, "input_tokens") {
-            // Anthropic reports cache reads and writes beside `input_tokens`;
-            // a write costs 1.25 times an input token, a read less than one.
+            // Anthropic reports cache reads and writes beside `input_tokens`,
+            // and splits writes by lifetime under `cache_creation`. A read
+            // costs less than an input token, a five-minute write 1.25 times
+            // one and a one-hour write twice one.
             let cache_read = count(usage, "cache_read_input_tokens").unwrap_or(0);
-            let cache_write = count(usage, "cache_creation_input_tokens").unwrap_or(0);
+            let lifetimes = usage.get("cache_creation");
+            let lifetime = |key| {
+                lifetimes
+                    .and_then(|lifetimes| count(lifetimes, key))
+                    .unwrap_or(0)
+            };
+            let hour_write = lifetime("ephemeral_1h_input_tokens");
+            let cache_write = count(usage, "cache_creation_input_tokens")
+                .unwrap_or(hour_write + lifetime("ephemeral_5m_input_tokens"));
+            let short_write = cache_write.saturating_sub(hour_write);
             return Some((
-                input + cache_read + (cache_write * 5).div_ceil(4),
-                count(usage, "output_tokens").unwrap_or(0),
+                input + cache_read + (short_write * 5).div_ceil(4) + hour_write * 2,
+                later_output
+                    .or_else(|| count(usage, "output_tokens"))
+                    .unwrap_or(0),
             ));
         }
+        later_output = later_output.or_else(|| count(usage, "output_tokens"));
         count(usage, "promptTokenCount").map(|input| {
             (
                 input,

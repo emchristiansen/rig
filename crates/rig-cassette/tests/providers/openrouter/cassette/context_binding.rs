@@ -1,17 +1,12 @@
 //! Live fact behind Rig replaying OpenRouter Claude turns verbatim: on each
-//! route OpenRouter serves Claude Opus 5.5 from, a turn's signed
-//! `reasoning_details` go back after the tool list changes, and the request
-//! succeeds. So Chat does not bind context on OpenRouter.
-//!
-//! | # | Cell | Route |
-//! |---|------|-------|
-//! | 1 | `anthropic` | Anthropic |
-//! | 2 | `amazon_bedrock` | Amazon Bedrock |
-//! | 3 | `google_vertex` | Google Vertex |
+//! route OpenRouter serves Claude Opus 5.5 from (Anthropic, Amazon Bedrock and
+//! Google Vertex), a turn's signed `reasoning_details` go back after the tool
+//! list changes, and the request succeeds. So Chat does not bind context on
+//! OpenRouter.
 
 use rig::completion::{CompletionRequest, Effort, Message, ToolDefinition};
 use rig::message::{ToolName, ToolResultContent, UserContent};
-use rig::providers::openrouter::extension::{OpenRouterOptions, ProviderPreferences};
+use rig::providers::openrouter::extension::{self as openrouter, ProviderPreferences};
 use serde_json::{Value, json};
 
 use rig_test_support::cassette_models::OpenAiModels;
@@ -35,12 +30,11 @@ fn tool(name: &str) -> ToolDefinition {
 
 /// Reasoning on, pinned to one route with no fallback.
 fn with_params(request: CompletionRequest, route: &str) -> CompletionRequest {
-    request.reasoning(Effort::High).provider_option(
-        OpenRouterOptions::new().provider(
-            ProviderPreferences::new()
-                .only([route])
-                .allow_fallbacks(false),
-        ),
+    request.reasoning(Effort::High).opt(
+        openrouter::PROVIDER,
+        ProviderPreferences::new()
+            .only([route])
+            .allow_fallbacks(false),
     )
 }
 
