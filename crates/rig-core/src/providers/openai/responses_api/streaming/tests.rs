@@ -1977,3 +1977,33 @@ fn a_failed_unary_body_is_the_provider_error_its_stream_event_is() {
     let folded = decode(Mode::Unary, frames(&[body]));
     assert!(folded.stop().is_failure(), "{:?}", folded.stop());
 }
+
+#[test]
+fn responses_cache_write_preserves_reported_counts() {
+    let mut usage = json!({
+        "input_tokens": 19129,
+        "input_tokens_details": {
+            "cached_tokens": 9472,
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 0, "ttl_12h_tokens": 0}
+        },
+        "output_tokens": 6,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 19135
+    });
+    let counts = super::usage_of(&usage);
+    assert_eq!(counts.cached_input_tokens, Some(9472));
+    assert_eq!(counts.cache_creation_input_tokens, Some(0));
+
+    usage["input_tokens_details"]["cache_write_tokens"] = json!(220);
+    assert_eq!(
+        super::usage_of(&usage).cache_creation_input_tokens,
+        Some(220)
+    );
+}
+
+#[test]
+fn responses_cache_write_stays_unknown_when_omitted() {
+    let usage = json!({"input_tokens_details": {"cached_tokens": 9472}});
+    assert_eq!(super::usage_of(&usage).cache_creation_input_tokens, None);
+}
